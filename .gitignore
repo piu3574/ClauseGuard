@@ -1,0 +1,48 @@
+# Secrets
+.env
+*.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+# Test and local cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+# Local diagnostic outputs
+/analysis_result.json
+/analysis_run.txt
+/check_st.txt
+/chunks.txt
+/docs.txt
+/e2e_stdout.txt
+/ret.txt
+/retrieval_policy.txt
+/ret_policy.txt
+/search_policy.json
+/tags.txt
+# Backend local artifacts
+/backend/test_artifacts/
+/backend/*.log
+/backend/*.txt
+/backend/diagnose_*.py
+# Local diagnostic scripts (review before publishing)
+/diagnose_local_llm.ps1
+/e2e_test.ps1
+
+# Local verification script
+/run_analysis.py
