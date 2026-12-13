@@ -88,3 +88,45 @@ async def test_health_db_unconfigured_body(client):
     body = response.json()
     assert body["status"] == "unconfigured"
     assert "DATABASE_URL" in body["detail"] or "env" in body["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_health_db_does_not_expose_connection_error_details(client):
+    settings = _unconfigured_settings()
+    settings.database_url = "configured"
+    sensitive_error = "postgresql://private-user:secret-password@private-host/db"
+    engine = MagicMock()
+    engine.connect.side_effect = Exception(sensitive_error)
+
+    with (
+        patch("app.api.routes.health.get_settings", return_value=settings),
+        patch("app.api.routes.health.get_engine", return_value=engine),
+    ):
+        response = await client.get("/api/health/db")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "error",
+        "detail": "Database connection failed.",
+    }
+    assert sensitive_error not in response.text
+
+
+@pytest.mark.asyncio
+async def test_health_db_runtime_error_does_not_expose_exception_details(client):
+    settings = _unconfigured_settings()
+    settings.database_url = "configured"
+    sensitive_error = "postgresql://private-user:secret-password@private-host/db"
+
+    with (
+        patch("app.api.routes.health.get_settings", return_value=settings),
+        patch("app.api.routes.health.get_engine", side_effect=RuntimeError(sensitive_error)),
+    ):
+        response = await client.get("/api/health/db")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "unconfigured",
+        "detail": "Database connection is not configured.",
+    }
+    assert sensitive_error not in response.text

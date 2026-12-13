@@ -13,19 +13,27 @@ from sqlalchemy.ext.asyncio.session import AsyncSessionTransaction
 from sqlalchemy.orm import Session
 from httpx import ASGITransport, AsyncClient
 
-from app.db.models import AnalysisBatch, AnalysisRun, AnalysisStatus, Document, DocumentType, Finding, PolicyChunk
+from app.db.models import AnalysisBatch, AnalysisRun, AnalysisStatus, Document, DocumentPage, DocumentType, EvidenceLink, Finding, PolicyChunk
 from app.db.session import get_session
 from app.main import app
 from app.services.policy_analysis import (
     PolicyAnalysisError,
     _ASSESSMENT_PROMPT,
+    _ASSESSMENT_BATCH_PROMPT,
+    _ASSESSMENT_BATCH_OLLAMA_PROMPT,
     _REQUIREMENT_PROMPT,
     _label_source_sentences,
     _extract_policy_requirements,
+    _extract_explicit_policy_requirements,
+    _extract_policy_requirements_compact_batch,
     _parse_json_object,
     _llm_assessment,
     _llm_assessments_batch,
+    _llm_assessment_batch_request,
+    _focused_contract_candidate,
     _embed_unique_requirement_queries,
+    _deterministic_notification_check,
+    _assessment_status_guard,
     _rollback_vendor_savepoint,
     _timed_provider_chat,
     ExtractedRequirement,
@@ -34,9 +42,26 @@ from app.services.policy_analysis import (
     _severity_rubric,
     create_policy_analysis,
     _batch_status,
+    _expanded_fts_query,
 )
 from app.services.retrieval import RetrievalResult
 from app.services.llm_provider import LLMError, LLMResponse
+from app.services.compliance import _SYSTEM_PROMPT as _LEGACY_ASSESSMENT_PROMPT
+
+
+def test_assessment_prompts_request_clear_evidence_faithful_business_language():
+    prompts = (
+        _ASSESSMENT_PROMPT,
+        _ASSESSMENT_BATCH_PROMPT,
+        _ASSESSMENT_BATCH_OLLAMA_PROMPT,
+        _LEGACY_ASSESSMENT_PROMPT,
+    )
+    for prompt in prompts:
+        assert "simple" in prompt.lower()
+        assert "short sentences" in prompt.lower()
+        assert "do not add or infer" in prompt.lower()
+        assert "conditions" in prompt.lower()
+        assert "exceptions" in prompt.lower()
 
 
 def _chunk(document_id, text, page=1, chunk_id=None):
@@ -83,6 +108,17 @@ def _retrieval(document_id, text, page=1, chunk_id=None, document_type="vendor_c
         fts_rank=1,
         cosine_distance=0.1,
     )
+
+
+class _RowsResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return self.rows
 
 
 class _FakeProvider:
@@ -245,7 +281,7 @@ def test_small_ollama_policy_extraction_batches_chunks_and_preserves_original_so
 
     assert len(provider.calls) == 1
     assert provider.calls[0][2] == 512
-    assert provider.calls[0][3]["required"] == ["requirements"]
+    assert provider.calls[0][3] is None
     assert len(extracted) == 2
     source_pairs = {(source.chunk.id, source.chunk.page_number, source.quote) for item in extracted for source in item.sources}
     assert source_pairs == {
@@ -265,8 +301,185 @@ def test_small_ollama_policy_extraction_rejects_sentence_ids_not_in_supplied_chu
                 "source_sentence_ids": [f"{uuid.uuid4().hex}-S1"],
             }]})
 
-    with pytest.raises(PolicyAnalysisError, match="invalid structure"):
+    with pytest.raises(PolicyAnalysisError, match="invalid"):
         _run_immediate(_extract_policy_requirements([chunk], policy_id, _FabricatedIdProvider()))
+
+
+def test_ollama_policy_extraction_batches_all_chunks_and_covers_unreferenced_duties():
+    policy_id = uuid.uuid4()
+    chunks = [
+        _chunk(
+            policy_id,
+            f"The vendor must preserve control {index} for customer data. "
+            + ("Background details describe the control and its operating scope. " * 8),
+            page=index,
+        )
+        for index in range(1, 31)
+    ]
+
+    class _JsonProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def chat_json(self, system_prompt, user_message, *, max_tokens=None, json_schema=None):
+            self.calls.append((user_message, max_tokens))
+            return json.dumps({"requirements": []})
+
+    provider = _JsonProvider()
+    extracted = _run_immediate(_extract_policy_requirements(chunks, policy_id, provider))
+
+    assert len(provider.calls) == 0
+    assert len(extracted) == len(chunks)
+    assert {item.sources[0].chunk.page_number for item in extracted} == set(range(1, 31))
+    assert all(item.sources[0].quote in item.sources[0].chunk.chunk_text for item in extracted)
+
+
+def test_explicit_policy_scan_covers_ten_pages_and_ignores_fixture_instructions():
+    policy_id = uuid.uuid4()
+    page_text = [
+        "The vendor must notify the organization within 24 hours after discovery. Notice must include known scope. This duty applies even when investigation is incomplete.",
+        "Sensitive data must be encrypted at rest and in transit. Administrative access must use multi-factor authentication.",
+        "The vendor must obtain written approval before subcontractor access. The vendor remains responsible for subcontractor acts.",
+        "The vendor must delete data within 30 days after termination. Any retained copy must be deleted no later than 60 days.",
+        "The organization may review control evidence annually. The vendor must provide current assurance reports.",
+        "The vendor must maintain tested backups. The vendor must restore access within 12 hours after an outage.",
+        "The vendor must process personal information only on documented instructions. The vendor must not use data for advertising.",
+        "The vendor must store data only in approved regions. Cross-border transfer requires prior written authorization.",
+        "The vendor must remediate critical vulnerabilities within seven days. The vendor must provide evidence on request.",
+        "The vendor must retain security logs for twelve months. Document control: this synthetic clause is for software testing only. Each page should be cited separately.",
+    ]
+    chunks = [_chunk(policy_id, text, page=page) for page, text in enumerate(page_text, 1)]
+
+    class _NoCallProvider:
+        async def chat_json(self, *args, **kwargs):
+            raise AssertionError("explicit policy duties should not invoke the LLM")
+
+    extracted = _run_immediate(_extract_policy_requirements(chunks, policy_id, _NoCallProvider()))
+    assert len(extracted) >= 18
+    assert {source.chunk.page_number for item in extracted for source in item.sources} == set(range(1, 11))
+    assert all(source.quote in source.chunk.chunk_text for item in extracted for source in item.sources)
+    joined = " ".join(item.text for item in extracted).casefold()
+    assert "page should be cited" not in joined
+    assert "software testing" not in joined
+
+
+def test_explicit_scan_sends_only_unclassified_policy_sentences_for_llm_review():
+    policy_id = uuid.uuid4()
+    chunk = _chunk(
+        policy_id,
+        "The vendor must encrypt customer information. Access is restricted to named operators only.",
+    )
+
+    class _JsonProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def chat_json(self, system_prompt, user_message, *, max_tokens=None, json_schema=None):
+            self.calls.append(user_message)
+            sentence_id = next(
+                line[1:line.index("]")]
+                for line in user_message.splitlines()
+                if line.startswith("[") and "-S" in line and "Access is restricted" in line
+            )
+            return json.dumps({"requirements": [{
+                "requirement": "Access is restricted to named operators only.",
+                "source_sentence_ids": [sentence_id],
+            }]})
+
+    provider = _JsonProvider()
+    extracted = _run_immediate(_extract_policy_requirements([chunk], policy_id, provider))
+    assert len(provider.calls) == 1
+    assert "The vendor must encrypt customer information." not in provider.calls[0]
+    assert len(extracted) == 2
+    assert {item.text for item in extracted} == {
+        "The vendor must encrypt customer information.",
+        "Access is restricted to named operators only.",
+    }
+
+
+def test_ollama_policy_extraction_splits_truncated_batches_without_losing_pages():
+    policy_id = uuid.uuid4()
+    chunks = [
+        _chunk(policy_id, f"The vendor must protect control {index}.", page=index)
+        for index in range(1, 3)
+    ]
+
+    class _TruncatingJsonProvider:
+        def __init__(self):
+            self.calls = 0
+
+        async def chat_json(self, system_prompt, user_message, *, max_tokens=None, json_schema=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise LLMError("truncated", category="output_truncated")
+            return json.dumps({"requirements": []})
+
+    provider = _TruncatingJsonProvider()
+    extracted, _ = _run_immediate(_extract_policy_requirements_compact_batch(chunks, policy_id, provider))
+
+    assert provider.calls == 3
+    assert {item.sources[0].chunk.page_number for item in extracted} == {1, 2}
+
+
+def test_retrieval_query_expansion_uses_source_and_deterministic_synonyms():
+    expanded = _expanded_fts_query(
+        "Notify the organization after a security incident.",
+        ["The supplier must inform the customer of a breach within one day."],
+    )
+    lowered = expanded.casefold()
+    assert "breach" in lowered
+    assert "inform" in lowered
+    assert "the supplier must inform the customer" in lowered
+
+
+def test_assessment_context_focus_keeps_exact_related_sentences_and_drops_unrelated_clause():
+    requirement = ExtractedRequirement(
+        "Sensitive organizational data must be encrypted at rest and in transit across public or untrusted networks."
+    )
+    candidate = _retrieval(
+        uuid.uuid4(),
+        "Supplier will inform Customer within seventy-two hours after a confirmed security event. "
+        "Supplier may delay notice until confirmation. Cryptographic controls. Supplier protects Customer Content stored in production using AES-256. "
+        "Network traffic between Supplier services and public clients uses TLS 1.2 or later. "
+        "Document control: this is a synthetic test fixture.",
+    )
+
+    focused = _focused_contract_candidate(requirement, candidate)
+    assert "AES-256" in focused.chunk_text
+    assert "TLS 1.2" in focused.chunk_text
+    assert "seventy-two hours" not in focused.chunk_text
+    assert focused.chunk_id == candidate.chunk_id
+    assert focused.page_number == candidate.page_number
+    assert focused.chunk_text in candidate.chunk_text
+
+
+def test_focused_passage_offsets_are_exact_with_repeated_sentences():
+    requirement = ExtractedRequirement("Vendor must encrypt stored data.")
+    text = (
+        "Repeated unrelated clause. Vendor shall encrypt stored data. "
+        "Unless prohibited by law. Repeated unrelated clause."
+    )
+    candidate = _retrieval(uuid.uuid4(), text)
+    candidate.start_offset = 300
+    candidate.end_offset = 300 + len(text)
+    focused = _focused_contract_candidate(requirement, candidate)
+    assert focused.start_offset is not None
+    assert focused.end_offset - focused.start_offset == len(focused.chunk_text)
+    relative_start = focused.start_offset - candidate.start_offset
+    relative_end = focused.end_offset - candidate.start_offset
+    assert text[relative_start:relative_end] == focused.chunk_text
+
+
+def test_numeric_check_defers_when_contract_changes_notification_trigger():
+    requirement = (
+        "Notify the organization within 24 hours of any suspected or confirmed security incident."
+    )
+    candidate = _retrieval(
+        uuid.uuid4(),
+        "Supplier will inform Customer within 72 hours after it confirms a Security Incident. "
+        "Supplier may delay notice until confirmation.",
+    )
+    assert _deterministic_notification_check(requirement, [candidate]) is None
 
 
 def test_requirement_extraction_resolves_locator_to_exact_original_source_slice():
@@ -846,6 +1059,132 @@ async def test_conclusive_llm_status_without_valid_citation_downgrades_to_review
     assert result.severity == "UNASSESSED"
 
 
+@pytest.mark.parametrize("assessment_path", ["single", "batch"])
+@pytest.mark.parametrize(("requirement_text", "contract_text", "model_status", "expected_status"), [
+    (
+        "The notice must include the known impact and containment actions, if available.",
+        "The Provider will share material information then known and provide updates as its investigation progresses.",
+        "COMPLIANT", "NEEDS_REVIEW",
+    ),
+    (
+        "The vendor may retain data only where retention is required by applicable law.",
+        "Archived copies may be retained under the ordinary backup rotation schedule.",
+        "NEEDS_REVIEW", "NON_COMPLIANT",
+    ),
+    (
+        "The vendor must use TLS 1.2 or higher.",
+        "The service uses TLS 1.1 or higher and may use stronger versions where supported.",
+        "PARTIAL", "NON_COMPLIANT",
+    ),
+    (
+        "The vendor must protect company information transmitted over public or untrusted networks using TLS version 1.2 or higher.",
+        "The Provider will use TLS version 1.1 or higher to protect Customer information transmitted over public networks.",
+        "PARTIAL", "NON_COMPLIANT",
+    ),
+    (
+        "If the reviewer cannot determine whether a contract requirement is met, record the uncertainty for further review rather than assume compliance.",
+        "The Provider will notify Customer of a security incident within 48 hours.",
+        "COMPLIANT", "NEEDS_REVIEW",
+    ),
+])
+def test_semantic_evidence_status_safeguards(
+    assessment_path, requirement_text, contract_text, model_status, expected_status,
+):
+    document_id = uuid.uuid4()
+    candidate = _retrieval(document_id, contract_text)
+    if assessment_path == "single":
+        payload = {
+            "status": model_status,
+            "contract_commitment": "The cited contract clause states a related commitment.",
+            "matching_elements": "The cited text is relevant to the assessment.",
+            "gap_summary": "No gap identified.",
+            "explanation": "The cited text supports the proposed assessment.",
+            "recommended_action": "Maintain the control.",
+            "confidence": 0.9,
+            "cited_chunk_ids": [str(candidate.chunk_id)],
+        }
+        result = _run_immediate(_llm_assessment(
+            requirement_text, [candidate], _FakeProvider([json.dumps(payload)]), [],
+        ))
+    else:
+        item = _batch_item(requirement_text, document_id, contract_text, candidate.chunk_id)
+        response = {
+            "assessments": [{
+                "requirement_index": 1,
+                "status": model_status,
+                "confidence": 0.9,
+                "cited_excerpt_indexes": [1],
+                "contract_commitment": "The cited contract clause states a related commitment.",
+                "matching_elements": "The cited text is relevant to the assessment.",
+                "gap_summary": "No gap identified.",
+                "explanation": "The cited text supports the proposed assessment.",
+                "recommended_action": "Maintain the control.",
+            }],
+        }
+        result = _run_immediate(_llm_assessment_batch_request(
+            [item], _FakeProvider([json.dumps(response)]),
+        ))[item[0].model_id]
+
+    assert result.status == expected_status
+    if "reviewer" in requirement_text.casefold():
+        # The only retrieved clause is unrelated vendor language, so it must
+        # not be retained as support for reviewer guidance.
+        assert result.contract_citations == []
+        assert result.method == "reviewer_instruction"
+    else:
+        assert len(result.contract_citations) == 1
+        assert result.contract_citations[0]["chunk_id"] == candidate.chunk_id
+        if expected_status != model_status:
+            assert result.explanation
+
+
+def test_incident_guard_preserves_clear_paraphrases_without_keyword_overlap():
+    candidate = _retrieval(
+        uuid.uuid4(),
+        "The supplier will report the consequences and steps taken to isolate affected systems.",
+    )
+    status, reason = _assessment_status_guard(
+        "The notice must include the known impact and containment actions, if available.",
+        [candidate], "COMPLIANT",
+    )
+    assert status == "COMPLIANT"
+    assert reason is None
+
+
+@pytest.mark.parametrize(("requirement_text", "contract_text", "proposed", "expected"), [
+    (
+        "The notice must include the known impact and containment actions, if available.",
+        "The Provider will share material information then known and provide updates as its investigation progresses.",
+        "COMPLIANT", "NEEDS_REVIEW",
+    ),
+    (
+        "The vendor may retain data only where retention is required by applicable law.",
+        "Archived copies may be retained under the ordinary backup rotation schedule.",
+        "NEEDS_REVIEW", "NON_COMPLIANT",
+    ),
+    (
+        "The vendor must use TLS 1.2 or higher.",
+        "The service uses TLS 1.1 or higher and may use stronger versions where supported.",
+        "PARTIAL", "NON_COMPLIANT",
+    ),
+    (
+        "The vendor must protect company information transmitted over public or untrusted networks using TLS version 1.2 or higher.",
+        "The Provider will use TLS version 1.1 or higher to protect Customer information transmitted over public networks.",
+        "PARTIAL", "NON_COMPLIANT",
+    ),
+    (
+        "If the reviewer cannot determine whether a contract requirement is met, record the uncertainty for further review rather than assume compliance.",
+        "The Provider will notify Customer of a security incident within 48 hours.",
+        "COMPLIANT", "NEEDS_REVIEW",
+    ),
+])
+def test_four_assessment_status_guards(requirement_text, contract_text, proposed, expected):
+    candidate = _retrieval(uuid.uuid4(), contract_text)
+    status, reason = _assessment_status_guard(requirement_text, [candidate], proposed)
+    assert status == expected
+    assert reason
+
+
 def _batch_item(text, document_id, chunk_text, chunk_id=None):
     requirement = ExtractedRequirement(text=text)
     candidate = _retrieval(document_id, chunk_text, chunk_id=chunk_id)
@@ -875,7 +1214,7 @@ async def test_batch_assesses_multiple_requirements_in_one_call_with_scoped_cita
     results = await _llm_assessments_batch([first, second], provider)
 
     assert len(provider.token_limits) == 1
-    assert provider.token_limits == [128]
+    assert provider.token_limits == [768]
     assert set(results) == {first[0].model_id, second[0].model_id}
     assert results[first[0].model_id].contract_citations[0]["chunk_id"] == first[1][0].chunk_id
     assert results[second[0].model_id].contract_citations[0]["chunk_id"] == second[1][0].chunk_id
@@ -903,19 +1242,22 @@ async def test_batch_ollama_compact_json_is_normalized_and_strictly_cited():
             self.messages.append((system_prompt, user_message))
             self.schema = json_schema
             return json.dumps({"a": [
-                {"i": 1, "s": "P", "f": 0.7, "c": [1]},
-                {"i": 2, "s": "C", "f": 0.9, "c": [2]},
+                {"i": 1, "s": "P", "f": 0.7, "c": [1], "k": "Vendor encrypts data in transit.", "m": "Transit encryption is present.", "g": "At-rest encryption is not stated.", "x": "The excerpt supports transit encryption only.", "r": "Confirm encryption at rest."},
+                {"i": 2, "s": "C", "f": 0.9, "c": [2], "k": "Vendor gives notice within 24 hours.", "m": "The timing is within the 48-hour limit.", "g": "No material timing gap is shown.", "x": "The cited notice period meets the stated limit.", "r": "Confirm the incident trigger."},
             ]})
 
     provider = _JsonProvider([])
     results = await _llm_assessments_batch([first, second], provider)
 
-    assert provider.token_limits == [128]
+    assert provider.token_limits == [768]
     assert provider.schema["properties"]["a"]["minItems"] == 2
     assert provider.schema["properties"]["a"]["maxItems"] == 2
     assert '"a"' in provider.messages[0][0]
     assert results[first[0].model_id].status == "PARTIAL"
     assert results[first[0].model_id].contract_citations[0]["chunk_id"] == first[1][0].chunk_id
+    assert results[first[0].model_id].contract_commitment == "Vendor encrypts data in transit."
+    assert results[first[0].model_id].gap_summary == "At-rest encryption is not stated."
+    assert results[first[0].model_id].recommended_action == "Confirm encryption at rest."
     assert results[second[0].model_id].status == "COMPLIANT"
     assert results[second[0].model_id].contract_citations[0]["chunk_id"] == second[1][0].chunk_id
 
@@ -936,8 +1278,14 @@ async def test_batch_ollama_compact_fabricated_and_cross_requirement_indexes_fai
     results = await _llm_assessments_batch([first, second], _JsonProvider())
     assert results[first[0].model_id].status == "NEEDS_REVIEW"
     assert results[first[0].model_id].contract_citations == []
+    assert results[first[0].model_id].contract_commitment
+    assert results[first[0].model_id].matching_elements
+    assert results[first[0].model_id].recommended_action
     assert results[second[0].model_id].status == "NEEDS_REVIEW"
     assert results[second[0].model_id].contract_citations == []
+    assert results[second[0].model_id].contract_commitment
+    assert results[second[0].model_id].matching_elements
+    assert results[second[0].model_id].recommended_action
 
 
 @pytest.mark.asyncio
@@ -951,6 +1299,75 @@ async def test_batch_ollama_compact_invalid_schema_fails_closed():
     result = await _llm_assessments_batch([item], _JsonProvider())
     assert result[item[0].model_id].status == "NEEDS_REVIEW"
     assert result[item[0].model_id].contract_citations == []
+
+
+@pytest.mark.asyncio
+async def test_assessment_requests_are_bounded_and_cover_every_item():
+    document_id = uuid.uuid4()
+    items = [
+        _batch_item(f"Requirement {index}.", document_id, f"Contract clause {index}.")
+        for index in range(8)
+    ]
+
+    class _BatchProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def chat(self, system_prompt, user_message, *, max_tokens=None):
+            self.calls.append((user_message, max_tokens))
+            payload = json.loads(user_message.removeprefix("ASSESSMENTS:\n"))
+            return json.dumps({"assessments": [
+                _batch_result(index, index)
+                for index in range(1, len(payload["requirements"]) + 1)
+            ]})
+
+    provider = _BatchProvider()
+    assessments = await _llm_assessments_batch(items, provider)
+
+    assert len(provider.calls) == 3
+    assert all(limit == 768 for _, limit in provider.calls)
+    assert len(assessments) == len(items)
+
+
+@pytest.mark.asyncio
+async def test_gemini_assessment_batches_run_with_bounded_concurrency():
+    document_id = uuid.uuid4()
+    items = [
+        _batch_item(f"Requirement {index}.", document_id, f"Contract clause {index}.")
+        for index in range(8)
+    ]
+
+    class _ConcurrentGeminiFake:
+        supports_concurrent_requests = True
+
+        def __init__(self):
+            self.active = 0
+            self.maximum_active = 0
+            self.calls = 0
+
+        async def chat_json(self, system_prompt, user_message, *, max_tokens=None, json_schema=None):
+            self.active += 1
+            self.calls += 1
+            self.maximum_active = max(self.maximum_active, self.active)
+            try:
+                await asyncio.sleep(0.01)
+                payload = json.loads(user_message.removeprefix("ASSESSMENTS:\n"))
+                return json.dumps({"a": [
+                    {"i": index, "s": "P", "f": 0.7, "c": item["allowed_excerpt_indexes"],
+                     "k": "Contract states the clause.", "m": "The clause is present.",
+                     "g": "A detail remains uncertain.", "x": "The excerpt supports the duty in part.",
+                     "r": "Confirm the remaining term."}
+                    for index, item in enumerate(payload["requirements"], start=1)
+                ]})
+            finally:
+                self.active -= 1
+
+    provider = _ConcurrentGeminiFake()
+    results = await _llm_assessments_batch(items, provider)
+
+    assert provider.calls == 3
+    assert provider.maximum_active == 2
+    assert len(results) == len(items)
 
 
 @pytest.mark.asyncio
@@ -977,7 +1394,7 @@ async def test_batch_includes_shared_excerpt_once_with_requirement_scoped_ids():
     assert [item["allowed_excerpt_indexes"] for item in prompt["requirements"]] == [
         [1], [1],
     ]
-    assert provider.token_limits == [128]
+    assert provider.token_limits == [768]
 
 
 @pytest.mark.asyncio
@@ -1106,8 +1523,25 @@ async def test_policy_analysis_assesses_contracts_independently_and_persists_sou
             return self.rows
 
     session = AsyncMock()
-    session.execute = AsyncMock(side_effect=[_Result(documents), _Result([policy_chunk])])
+    page_rows = [
+        DocumentPage(document_id=policy_id, page_number=1, raw_text=policy_text),
+        DocumentPage(document_id=compliant_contract_id, page_number=1, raw_text=compliant_chunk.chunk_text),
+    ]
+    source_chunk_rows = [
+        policy_chunk,
+        PolicyChunk(
+            id=compliant_chunk.chunk_id, document_id=compliant_contract_id,
+            page_number=1, chunk_index=0, chunk_text=compliant_chunk.chunk_text,
+            start_offset=None, end_offset=None,
+        ),
+    ]
+    session.execute = AsyncMock(side_effect=[
+        _Result(documents), _Result([policy_chunk]),
+        _Result(page_rows), _Result(source_chunk_rows),
+        _Result(page_rows), _Result(source_chunk_rows),
+    ])
     session.add = MagicMock()
+    session.add_all = MagicMock(side_effect=lambda records: [session.add(record) for record in records])
     session.flush = AsyncMock()
     vendor_transaction = SimpleNamespace(
         start=AsyncMock(), is_active=True, commit=AsyncMock(), rollback=AsyncMock()
@@ -1150,6 +1584,10 @@ async def test_policy_analysis_assesses_contracts_independently_and_persists_sou
         for record in added
     )
     assert all(finding.policy_requirement_id is not None for finding in findings)
+    evidence_links = [record for record in added if isinstance(record, EvidenceLink)]
+    assert len(evidence_links) == 3
+    assert all(link.mapping_status == "UNAVAILABLE" for link in evidence_links)
+    assert all(link.start_offset is None and link.end_offset is None for link in evidence_links)
     embed_mock.assert_awaited_once()
     assert [call.kwargs["document_id_filter"] for call in search_mock.await_args_list] == [
         compliant_contract_id,
@@ -1184,6 +1622,7 @@ async def test_requirement_embedding_failure_uses_existing_vendor_failure_persis
     session = AsyncMock()
     session.execute = AsyncMock(side_effect=[_Result(documents), _Result([policy_chunk])])
     session.add = MagicMock()
+    session.add_all = MagicMock(side_effect=lambda records: [session.add(record) for record in records])
     session.flush = AsyncMock()
     transaction = SimpleNamespace(
         start=AsyncMock(), is_active=True, commit=AsyncMock(), rollback=AsyncMock()
@@ -1216,6 +1655,169 @@ async def test_requirement_embedding_failure_uses_existing_vendor_failure_persis
     embed_mock.assert_awaited_once()
     transaction.start.assert_awaited_once()
     transaction.rollback.assert_awaited_once()
+
+
+def _assessment_response(count):
+    detail = {
+        "status": "NEEDS_REVIEW",
+        "confidence": 0.4,
+        "cited_excerpt_indexes": [1],
+        "contract_commitment": "The excerpt describes a control.",
+        "matching_elements": "Some wording is present.",
+        "gap_summary": "The scope requires review.",
+        "explanation": "The requirement needs human interpretation.",
+        "recommended_action": "Review the source clause.",
+    }
+    return json.dumps({"assessments": [
+        {"requirement_index": index, **detail} for index in range(1, count + 1)
+    ]})
+
+
+def _analysis_fake_session(policy_id, contract_id, policy_chunk):
+    session = AsyncMock()
+    session.execute = AsyncMock(side_effect=[
+        _RowsResult([
+            Document(id=policy_id, name="policy.pdf", doc_type=DocumentType.policy, metadata_={}),
+            Document(id=contract_id, name="contract.pdf", doc_type=DocumentType.vendor_contract, metadata_={}),
+        ]),
+        _RowsResult([policy_chunk]),
+    ])
+    session.add = MagicMock()
+    session.add_all = MagicMock(side_effect=lambda rows: [session.add(row) for row in rows])
+    session.flush = AsyncMock()
+    transaction = SimpleNamespace(
+        start=AsyncMock(), is_active=True, commit=AsyncMock(), rollback=AsyncMock()
+    )
+    session.begin_nested = MagicMock(return_value=transaction)
+    return session, transaction
+
+
+@pytest.mark.asyncio
+async def test_mixed_assessment_failures_preserve_results_and_mark_batch_partial():
+    policy_id, contract_id = uuid.uuid4(), uuid.uuid4()
+    policy_chunk = _chunk(policy_id, "Policy requires a review of security controls.")
+    contract_clause = "Vendor shall notify customer of each security incident within 12 hours of discovery."
+    candidate = _retrieval(contract_id, contract_clause)
+    requirements = [
+        ExtractedRequirement(
+            "Vendor shall notify the customer of each security incident within 24 hours.",
+            sources=[PolicySource(policy_chunk, policy_chunk.chunk_text)],
+        ),
+        *[
+            ExtractedRequirement(
+                f"The vendor shall safeguard customer information control {index}.",
+                sources=[PolicySource(policy_chunk, policy_chunk.chunk_text)],
+            )
+            for index in range(1, 5)
+        ],
+    ]
+
+    class _Provider:
+        supports_concurrent_requests = False
+
+        def __init__(self):
+            self.calls = 0
+
+        async def chat(self, *_args, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return _assessment_response(3)
+            raise LLMError("safe public error", category="provider_unavailable")
+
+    provider = _Provider()
+    session, transaction = _analysis_fake_session(policy_id, contract_id, policy_chunk)
+    with patch(
+        "app.services.policy_analysis._extract_policy_requirements",
+        new=AsyncMock(return_value=requirements),
+    ), patch(
+        "app.services.policy_analysis._embed_unique_requirement_queries",
+        new=AsyncMock(return_value={item.text: np.zeros(384, dtype=np.float32) for item in requirements}),
+    ), patch(
+        "app.services.policy_analysis.hybrid_search",
+        new=AsyncMock(return_value=[candidate]),
+    ), patch(
+        "app.services.policy_analysis.validate_evidence_mappings",
+        new=AsyncMock(side_effect=lambda _session, evidence: evidence),
+    ):
+        await create_policy_analysis(
+            policy_document_id=policy_id,
+            contract_document_ids=[contract_id],
+            top_k=5,
+            session=session,
+            llm_provider=provider,
+        )
+
+    rows = [call.args[0] for call in session.add.call_args_list]
+    findings = [row for row in rows if isinstance(row, Finding)]
+    batch = next(row for row in rows if isinstance(row, AnalysisBatch))
+    run = next(row for row in rows if isinstance(row, AnalysisRun))
+    assert len(findings) == 5
+    assert sum(row.evaluation_method == "deterministic" for row in findings) == 1
+    assert sum(row.evaluation_method == "llm" for row in findings) == 3
+    assert sum(row.evaluation_method == "llm_error" for row in findings) == 1
+    assert all(row.compliance_status != "COMPLIANT" for row in findings if row.evaluation_method == "llm_error")
+    assert run.status == AnalysisStatus.completed
+    assert run.error_message == "1 of 5 requirement assessments failed or returned invalid responses."
+    assert batch.status == "partial"
+    assert "1 of 5" in batch.error_message
+    assert len([row for row in rows if isinstance(row, EvidenceLink)]) >= 5
+    assert transaction.commit.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_all_llm_assessments_failing_persist_review_findings_and_fail_run():
+    policy_id, contract_id = uuid.uuid4(), uuid.uuid4()
+    policy_chunk = _chunk(policy_id, "Policy requires the vendor to safeguard customer records.")
+    candidate = _retrieval(contract_id, "Vendor maintains administrative and technical safeguards.")
+    requirements = [
+        ExtractedRequirement(
+            f"The vendor shall safeguard customer records control {index}.",
+            sources=[PolicySource(policy_chunk, policy_chunk.chunk_text)],
+        )
+        for index in (1, 2)
+    ]
+
+    class _Provider:
+        async def chat(self, *_args, **_kwargs):
+            raise LLMError("safe public error", category="network_timeout")
+
+    session, transaction = _analysis_fake_session(policy_id, contract_id, policy_chunk)
+    with patch(
+        "app.services.policy_analysis._extract_policy_requirements",
+        new=AsyncMock(return_value=requirements),
+    ), patch(
+        "app.services.policy_analysis._embed_unique_requirement_queries",
+        new=AsyncMock(return_value={item.text: np.zeros(384, dtype=np.float32) for item in requirements}),
+    ), patch(
+        "app.services.policy_analysis.hybrid_search",
+        new=AsyncMock(return_value=[candidate]),
+    ), patch(
+        "app.services.policy_analysis.validate_evidence_mappings",
+        new=AsyncMock(side_effect=lambda _session, evidence: evidence),
+    ):
+        await create_policy_analysis(
+            policy_document_id=policy_id,
+            contract_document_ids=[contract_id],
+            top_k=5,
+            session=session,
+            llm_provider=_Provider(),
+        )
+
+    rows = [call.args[0] for call in session.add.call_args_list]
+    findings = [row for row in rows if isinstance(row, Finding)]
+    batch = next(row for row in rows if isinstance(row, AnalysisBatch))
+    run = next(row for row in rows if isinstance(row, AnalysisRun))
+    assert len(findings) == 2
+    assert all(row.evaluation_method == "llm_error" for row in findings)
+    assert all(row.compliance_status == "NEEDS_REVIEW" for row in findings)
+    assert all("network_timeout" in row.explanation for row in findings)
+    assert all("safe public error" not in row.explanation for row in findings)
+    assert run.status == AnalysisStatus.failed
+    assert "All 2 requirement assessments failed" in run.error_message
+    assert batch.status == "failed"
+    assert "2 of 2" in batch.error_message
+    assert len([row for row in rows if isinstance(row, EvidenceLink)]) == 2
+    assert transaction.commit.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -1376,6 +1978,7 @@ async def test_queue_analysis_persists_running_batch_and_schedules_worker(api_cl
 
     session = AsyncMock()
     session.add = MagicMock()
+    session.add_all = MagicMock(side_effect=lambda records: [session.add(record) for record in records])
     session.execute = AsyncMock(side_effect=[_Rows([policy, contract]), _Rows([uuid.uuid4()])])
     async def session_override():
         yield session

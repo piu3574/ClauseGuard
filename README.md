@@ -1,417 +1,219 @@
 # ClauseGuard
 
-### AI-powered policy and contract compliance review
+**Evidence-led policy and vendor contract review**
 
-**ClauseGuard** compares requirements extracted from an organization's policy PDFs with evidence retrieved from vendor contract PDFs, then saves findings with page- and chunk-linked citations.
+ClauseGuard extracts requirements from organizational policy PDFs, retrieves related passages from vendor contracts, and presents compliance findings with source citations. It is a review aid, not legal advice or a replacement for human review.
 
-ClauseGuard is built for evidence-led review: a model can help interpret a requirement, but the backend validates source references and derives citations from the original retrieved records.
+## What it does
 
-## The problem
+- Extracts selectable PDF text page by page with PyMuPDF.
+- Prepares documents with page-local, structure-aware paragraph and sentence chunks. Chunks use the actual all-MiniLM-L6-v2 tokenizer, target at most 200 wordpieces including special tokens, and retain exact half-open source offsets. Chunks do not overlap.
+- Generates normalized 384-dimensional embeddings with Sentence Transformers.
+- Retrieves contract passages through PostgreSQL full-text search and pgvector semantic search, then combines the ranked results with Reciprocal Rank Fusion (RRF, k=60).
+- Extracts policy requirements and assesses contracts using source-grounded LLM analysis, with deterministic checks for supported numeric requirements.
+- Validates evidence references against source records before saving citations.
+- Shows saved findings alongside the original policy and contract PDFs. Only evidence with validated source offsets and reliable word coordinates is highlighted; unavailable mappings remain text without a fabricated highlight.
 
-Organizations often review vendor agreements manually against internal security and privacy policies. That work is repetitive, difficult to scale, and easy to lose traceability for: a conclusion is useful only if a reviewer can find the exact policy and contract passages behind it.
+## Workflow
 
-ClauseGuard brings document preparation, evidence retrieval, assessment, and saved review history into one workflow. It is a review aid, not a legal opinion or a substitute for human approval.
+1. Upload policy and contract PDFs. The backend extracts each page's text and stores the original PDF.
+2. Prepare each document. Page text is divided at structural, paragraph, and sentence boundaries, then embedded and stored in PostgreSQL.
+3. Extract assessable requirements from the prepared policy. Candidate sentence references are checked against their source chunks.
+4. Search the selected contract for each requirement with pgvector and PostgreSQL full-text search. RRF merges the two rankings.
+5. Assess retrieved evidence, validate citations, and save the analysis.
+6. Review findings and compare policy and contract PDFs side by side.
 
-## Features
+## Compliance statuses
 
-- Upload policy and vendor contract PDFs and extract text page by page.
-- Prepare documents into overlapping text chunks with normalized 384-dimensional embeddings.
-- Retrieve evidence using PostgreSQL full-text search and pgvector cosine similarity, then combine rankings with Reciprocal Rank Fusion (RRF).
-- Extract policy requirements with sentence-level source references that are checked against the supplied policy chunks.
-- Assess multiple requirements for each selected contract, including deterministic checks for supported numeric notification periods and model-based assessments for other requirements.
-- Validate assessment evidence against the excerpts allowed for that requirement; derive citation text, document IDs, chunk IDs, and page numbers from original source records.
-- Fail closed to `NEEDS_REVIEW` when evidence is missing, malformed, or outside the requirement's allowed sources.
-- Persist policy-wide analysis batches, vendor runs, findings, and evidence links in PostgreSQL.
-- Review saved analyses, history, and side-by-side extracted-page evidence in the React interface.
-
-## How ClauseGuard works
-
-1. **Upload:** The user labels a PDF as a policy or vendor contract. FastAPI validates the upload and PyMuPDF extracts text with one-based page numbers. The database stores document metadata and extracted page text.
-2. **Prepare:** The user prepares the uploaded document. ClauseGuard splits page text into character-based overlapping chunks, generates embeddings with `all-MiniLM-L6-v2`, and stores chunk text, page metadata, and vectors in `policy_chunks`.
-3. **Extract policy requirements:** The analysis workflow loads the prepared policy chunks. The configured LLM returns candidate requirements with source sentence IDs. ClauseGuard checks IDs against the exact source chunk and retrieves the source sentence text itself.
-4. **Retrieve contract evidence:** Each requirement is embedded and searched against the selected contract using semantic and full-text retrieval. The two ranked result sets are fused with RRF.
-5. **Assess:** Supported numeric notification checks may be evaluated deterministically. Remaining requirements for a contract are sent in a structured batch to the configured LLM provider.
-6. **Validate and cite:** The backend checks that every cited excerpt index is permitted for that requirement. It maps accepted references back to the original retrieved records and constructs citations from those records; model-generated source text is not trusted as a citation.
-7. **Persist and review:** ClauseGuard saves the batch, vendor run, findings, and evidence links. The frontend displays status, findings, citations, and extracted source pages, and lets a reviewer reopen saved analyses from history.
+- **COMPLIANT** — the evidence supports every material part of the requirement.
+- **PARTIAL** — the contract supports some parts, or differs on a material condition.
+- **NON_COMPLIANT** — the contract clearly contradicts or fails an explicit requirement.
+- **NEEDS_REVIEW** — evidence is missing, ambiguous, unrelated, or insufficient to support another status.
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    User[Reviewer]
-    UI[React + Vite web app]
-    API[FastAPI API]
-    PDF[PyMuPDF page extraction]
-    Chunk[Page-aware overlapping chunking]
-    Embed[Sentence Transformers<br/>all-MiniLM-L6-v2<br/>384 dimensions]
-    DB[(PostgreSQL + pgvector)]
-    Extract[Policy requirement extraction<br/>sentence IDs validated against source]
-    Search[Hybrid retrieval<br/>vector + PostgreSQL full-text]
-    RRF[RRF ranking]
-    Assess[Deterministic checks +<br/>batched LLM assessment]
-    Validate[Requirement-scoped evidence validation<br/>and citation construction]
-    LLM[Ollama qwen2.5:3b<br/>or OpenAI-compatible provider]
+~~~mermaid
+flowchart LR
+    UI[React + Vite] --> API[FastAPI]
+    API --> PDF[PyMuPDF extraction]
+    PDF --> P[(PostgreSQL + pgvector)]
+    API --> S[(Local original PDF storage)]
+    P --> C[Page-local structure-aware chunking]
+    C --> E[Sentence Transformers<br/>all-MiniLM-L6-v2<br/>384 dimensions]
+    E --> P
+    P --> R[Vector + PostgreSQL full-text retrieval]
+    R --> F[RRF]
+    F --> A[Deterministic checks + LLM assessment]
+    L[Gemini, Ollama, or OpenAI-compatible provider] <--> A
+    L <--> X[Policy requirement extraction]
+    X --> V[Source and evidence validation]
+    A --> V --> P
+    P --> UI
+    UI -->|loopback PDF endpoint| S
+~~~
 
-    User --> UI
-    UI -->|/api via Vite proxy| API
-    API --> PDF --> DB
-    DB --> Chunk --> Embed --> DB
-    API --> Extract
-    Extract <--> LLM
-    Extract --> Search
-    Search --> Embed
-    Search --> DB
-    Search --> RRF --> Assess
-    Assess <--> LLM
-    Assess --> Validate --> DB
-    DB -->|history, findings, evidence| API --> UI
-```
+## Technology
 
-## Technology stack
+| Area | Implementation |
+|---|---|
+| Backend | Python, FastAPI, Uvicorn, SQLAlchemy async |
+| Frontend | React, Vite, React Router |
+| Database and retrieval | PostgreSQL, pgvector, PostgreSQL full-text search, RRF |
+| PDF handling | PyMuPDF extraction; PDF.js rendering in the comparison viewer |
+| Embeddings | Sentence Transformers, all-MiniLM-L6-v2, 384 dimensions |
+| LLM providers | Google Gemini via the Google Gen AI SDK, Ollama, or an OpenAI-compatible API |
 
-| Area | Technology | Role |
-|---|---|---|
-| Backend API | Python, FastAPI, Uvicorn | HTTP endpoints, validation, and application lifecycle |
-| Frontend | React, Vite, React Router | Document workspace, analysis setup, history, and evidence views |
-| Database | PostgreSQL (Supabase-supported), pgvector, `pg_trgm` | Persistent documents, page text, chunks, embeddings, runs, findings, and evidence |
-| Database access | SQLAlchemy async, psycopg 3 | Async engine, sessions, and persistence |
-| PDF processing | PyMuPDF (`fitz`) | Page-by-page text extraction |
-| Embeddings | Sentence Transformers, `all-MiniLM-L6-v2` | Local 384-dimensional normalized vectors |
-| LLM providers | Ollama or OpenAI-compatible chat API | Structured policy extraction and contract assessment |
-| Testing | pytest, pytest-asyncio, HTTPX, Node.js test runner | Backend and frontend tests |
+## Local setup (Windows)
 
-## RAG, hybrid retrieval, and RRF
+Prerequisites: PowerShell, Python 3.10, Node.js ^20.19.0 or >=22.12.0, and PostgreSQL with pgvector, pg_trgm, and pgcrypto. The all-MiniLM-L6-v2 model must be cached locally because the backend loads it in local-only mode.
 
-ClauseGuard stores each prepared text chunk with its document, page number, and embedding. At analysis time, each requirement is embedded with the same model and normalization used for stored chunks.
+From the project root:
 
-For each retrieval query, the backend runs two searches:
-
-- **Semantic search:** pgvector cosine distance ranks chunks by vector similarity.
-- **Full-text search:** PostgreSQL's English text-search vector ranks lexical matches.
-
-The retrieval service fetches candidates from both paths and merges their ranks with Reciprocal Rank Fusion using `k = 60`. RRF combines rank positions without requiring the vector distance and text-search scores to share a scale. The requested `top_k` is applied after fusion; document type and document ID filters constrain the search when supplied.
-
-The trigram extension/index is created by the initial migration, but the current hybrid retrieval path uses vector similarity and PostgreSQL full-text search.
-
-## Evidence validation and citation traceability
-
-- Policy extraction uses sentence IDs scoped to the exact chunk given to the model. Unknown or missing IDs and malformed results are rejected. The backend obtains the original sentence text from the chunk rather than accepting model-written evidence text.
-- Contract assessment uses excerpt indices scoped to each individual requirement. An index from another requirement's allowed set is rejected.
-- Accepted citations are constructed from original retrieval records and include document ID, chunk ID, page number, document type, and quoted source text.
-- Missing or invalid evidence does not produce an unsupported compliance verdict; the finding fails closed to `NEEDS_REVIEW` where applicable.
-- The comparison page displays extracted page text and citation metadata. The application does not currently serve the original PDF bytes in that view.
-
-## Screenshots
-
-No verified screenshots are currently included. Add real captures before release; do not use these labels as image assets.
-
-- **Dashboard:** `[Screenshot placeholder — add a real dashboard capture]`
-- **Document library:** `[Screenshot placeholder — add a real document-library capture]`
-- **Saved analysis and evidence comparison:** `[Screenshot placeholder — add a real finding and citation capture]`
-
-## Project structure
-
-```text
-ClauseGuard/
-├── backend/
-│   ├── app/
-│   │   ├── api/routes/       # health, documents, embeddings, retrieval, analyses
-│   │   ├── core/             # Pydantic settings
-│   │   ├── db/               # SQLAlchemy models, async engine, session dependency
-│   │   ├── schemas/          # API request and response models
-│   │   └── services/         # PDF extraction, chunking, embeddings, retrieval, analysis
-│   ├── migrations/           # Ordered SQL migrations (001, 002)
-│   ├── tests/                # Unit and opt-in live integration tests
-│   ├── test_artifacts/       # Test support files
-│   ├── .env.example          # Safe configuration template
-│   ├── requirements.txt
-│   └── start_test_backend_8002.ps1  # Windows Selector-loop, Ollama test launcher
-├── frontend/
-│   ├── src/
-│   │   ├── components/       # Shared layout, notices, citations, status UI
-│   │   ├── pages/            # Dashboard, documents, analyses, history, comparison
-│   │   └── services/         # API client and comparison/filter helpers
-│   ├── .env.example
-│   ├── package.json
-│   ├── package-lock.json
-│   ├── index.html
-│   ├── eslint.config.js
-│   ├── postcss.config.js
-│   ├── tailwind.config.js
-│   └── vite.config.js        # Development server and /api proxy to port 8002
-├── diagnose_local_llm.ps1   # Local-provider diagnostic
-├── e2e_test.ps1             # Legacy live runner; review before use
-├── run_analysis.py          # Local analysis helper
-├── .gitignore
-└── README.md
-```
-
-Generated caches and local outputs (including `.venv`, `node_modules`, `dist`, Python caches, and root-level diagnostic output files) are omitted from the tree. Review local diagnostic artifacts before publishing a public repository.
-
-## Prerequisites
-
-- Windows 10/11 with PowerShell.
-- Python 3.10 or later. The code uses Python 3.10 type syntax.
-- Node.js compatible with Vite 7. The locked frontend dependency requires Node.js `^20.19.0` or `>=22.12.0`, and npm.
-- A PostgreSQL database with permission to install/use `pgvector`, `pg_trgm`, and `pgcrypto` extensions. Supabase PostgreSQL is supported.
-- Ollama with `qwen2.5:3b` pulled for the recommended local configuration, or an OpenAI-compatible endpoint and API key.
-- The `all-MiniLM-L6-v2` model present in the local Hugging Face cache. ClauseGuard loads it with `local_files_only=True`; application startup does not download it.
-
-CPU-only operation is supported. On an 8 GB CPU-only laptop, local LLM inference can take several minutes, especially for larger policies. Prefer small, text-based PDFs for an interactive demonstration.
-
-## Windows installation and setup
-
-Run these commands from the project root in PowerShell.
-
-### 1. Create the backend environment and install dependencies
-
-```powershell
+~~~powershell
 py -3.10 -m venv backend\.venv
 backend\.venv\Scripts\python.exe -m pip install --upgrade pip
 backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-```
+if (-not (Test-Path -LiteralPath backend\.env)) {
+    Copy-Item backend\.env.example backend\.env
+} else {
+    Write-Host 'backend\.env already exists; leaving it unchanged.'
+}
+~~~
 
-### 2. Configure the backend
+Cache the embedding model once while internet access is available, before starting the backend:
 
-```powershell
-Copy-Item backend\.env.example backend\.env
-```
-
-Edit `backend\.env` locally. Do not commit it. Set `DATABASE_URL` to the Supabase/PostgreSQL URI using the SQLAlchemy psycopg scheme shown below. Set `LLM_PROVIDER_TYPE=ollama` for local inference.
-
-```dotenv
-DATABASE_URL=postgresql+psycopg://USER:URL_ENCODED_PASSWORD@HOST:PORT/DATABASE
-DEBUG=false
-MAX_UPLOAD_BYTES=20971520
-CHUNK_SIZE=500
-CHUNK_OVERLAP=50
-
-LLM_PROVIDER_TYPE=ollama
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_MODEL=qwen2.5:3b
-OLLAMA_TIMEOUT=120.0
-```
-
-The database URL is a placeholder; use the URI for your own database and URL-encode special characters in database usernames/passwords. Environment variables supplied to the process take precedence over values in `backend\.env`. The code default for `LLM_PROVIDER_TYPE` is `openai_compatible`, so set it explicitly when using Ollama. The example file and Windows test launcher select Ollama.
-
-For an OpenAI-compatible provider instead, set `LLM_PROVIDER_TYPE=openai_compatible`, then configure these variables:
-
-```dotenv
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_API_KEY=YOUR_API_KEY
-LLM_MODEL=gpt-4o-mini
-LLM_TEMPERATURE=0.0
-LLM_MAX_TOKENS=2048
-```
-
-Keep API keys private and use only an endpoint approved for the documents being reviewed. Provider-specific analysis calls may use code-defined output limits.
-
-`frontend\.env.example` contains `VITE_API_BASE_URL=/api`. This is the normal local setting; Vite proxies `/api` to the backend on port `8002`.
-
-### 3. Set up PostgreSQL and pgvector
-
-The repository uses ordered SQL scripts rather than Alembic. Apply these files to the intended database, in order, using the Supabase SQL Editor or a PostgreSQL client with the required extension permissions:
-
-1. `backend/migrations/001_initial_schema.sql`
-2. `backend/migrations/002_policy_analysis.sql`
-
-The initial migration enables `pgcrypto`, `vector`, and `pg_trgm`, and creates the document, page, requirement, chunk, run, finding, evidence, and review-decision tables. The second migration adds policy-analysis batches, source-chunk links, and expanded finding fields. Review the SQL and confirm the target database before applying migrations, especially for any non-development environment.
-
-The application expects an async SQLAlchemy URL with the `postgresql+psycopg://` scheme. Check `/api/health/db` after startup; it performs a read-only `SELECT 1`.
-
-### 4. Install and prepare Ollama
-
-Install Ollama for Windows, start the Ollama application (or run `ollama serve` if its local service is not already running), and pull the configured model:
-
-```powershell
-ollama pull qwen2.5:3b
-ollama list
-```
-
-The backend launcher selects `LLM_PROVIDER_TYPE=ollama` and `OLLAMA_MODEL=qwen2.5:3b`. The Ollama base URL defaults to `http://localhost:11434`.
-
-### 5. Cache the embedding model
-
-The backend deliberately loads the embedding model in local-only mode. If the model is not already in the current Windows user's Hugging Face cache, populate that cache once while internet access is available:
-
-```powershell
+~~~powershell
 backend\.venv\Scripts\python.exe -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
-```
+~~~
 
-This downloads only the embedding model into the standard Hugging Face cache. The application itself then loads the cached model offline and verifies that it produces 384-dimensional vectors.
+Edit backend\.env locally. Set DATABASE_URL to your PostgreSQL URI using the postgresql+psycopg:// scheme. Do not commit the file. Apply the SQL migrations manually, in order, to the intended database:
 
-### 6. Start the backend
+1. backend/migrations/001_initial_schema.sql
+2. backend/migrations/002_policy_analysis.sql
+3. backend/migrations/003_page_word_coordinates.sql
+4. backend/migrations/004_chunk_source_offsets.sql
+5. backend/migrations/005_evidence_source_provenance.sql
 
-In a dedicated PowerShell window, from the project root:
+There is no automated migration runner. Review the target database before applying SQL.
 
-```powershell
+Choose one LLM provider in backend\.env:
+
+- Local Ollama: LLM_PROVIDER=ollama, OLLAMA_MODEL=qwen2.5:3b. Install Ollama and pull that model with ollama pull qwen2.5:3b.
+- Gemini: LLM_PROVIDER=gemini, GEMINI_API_KEY=..., and optionally GEMINI_MODEL.
+- OpenAI-compatible: LLM_PROVIDER=openai_compatible, with LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL.
+
+Important settings (environment values override these defaults):
+
+| Setting | Default | Notes |
+|---|---:|---|
+| PUBLIC_DEMO_READ_ONLY | false | Rejects API writes and scopes public document and saved-analysis reads to allowlists. |
+| PUBLIC_DEMO_PDF_DOCUMENT_IDS | empty | Comma-separated UUIDs for approved public sample documents and PDFs. |
+| PUBLIC_DEMO_ANALYSIS_IDS | empty | Comma-separated UUIDs for approved saved analyses shown in public mode. |
+| CORS_ALLOWED_ORIGINS | localhost:5173, 127.0.0.1:5173 | Comma-separated exact frontend origins; localhost origins remain available. Wildcards are rejected. |
+| MAX_UPLOAD_BYTES | 20971520 | 20 MiB upload limit |
+| CHUNK_MAX_TOKENS | 200 | Tokenizer-aware chunk target; configurable from 1 to 200 |
+| DOCUMENT_STORAGE_DIR | backend/storage/pdfs | Local original-PDF storage directory |
+| LOCAL_PDF_DOWNLOAD_ENABLED | false | Enables loopback-only original PDF access in local mode |
+| GEMINI_TIMEOUT_SECONDS | 60 | Per-attempt Gemini timeout |
+| LLM_PROVIDER_STAGE_DEADLINE_SECONDS | 120 | Shared provider-call budget for one analysis; maximum 240 |
+
+Gemini and OpenAI-compatible providers send selected policy and contract text to their configured external service. Review its data-handling terms before use. The tracked Windows launcher below deliberately selects Ollama. To run another provider on Windows, set its variables in backend\.env and start Uvicorn with the Windows Selector event-loop policy:
+
+~~~powershell
+Set-Location backend
+$launcher = @'
+import asyncio
+asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+import uvicorn
+uvicorn.run("app.main:app", host="127.0.0.1", port=8002)
+'@
+$launcher | .\.venv\Scripts\python.exe -
+~~~
+
+For the local Ollama setup, from the project root run the tracked launcher:
+
+~~~powershell
 powershell -ExecutionPolicy Bypass -File .\backend\start_test_backend_8002.ps1
-```
+~~~
 
-This Windows launcher sets `WindowsSelectorEventLoopPolicy` before Uvicorn creates its event loop, sets the local Ollama provider/model, and binds the test backend to `127.0.0.1:8002`. It refuses to start if port `8002` is already occupied. The backend still loads database configuration from `backend\.env`.
+The launcher binds to 127.0.0.1:8002, refuses an occupied port, and selects Ollama. Check backend and database health:
 
-Check service and database health in another terminal:
-
-```powershell
+~~~powershell
 curl.exe http://127.0.0.1:8002/api/health
 curl.exe http://127.0.0.1:8002/api/health/db
-```
-
-Interactive API documentation is at `http://127.0.0.1:8002/api/docs`.
-
-On non-Windows systems, after configuring the environment and database, the backend can be started from `backend` with:
-
-```shell
-uvicorn app.main:app --host 127.0.0.1 --port 8002
-```
-
-### 7. Start the frontend
+~~~
 
 In a second PowerShell window:
 
-```powershell
+~~~powershell
 Set-Location frontend
 npm ci
 npm run dev
-```
+~~~
 
-Open `http://127.0.0.1:5173`. The Vite config binds to `127.0.0.1:5173` and proxies API requests to `http://127.0.0.1:8002`.
+Open http://127.0.0.1:5173. Vite proxies /api to the backend at 127.0.0.1:8002.
 
-## Using the application
+## Use the application
 
-1. Open **Documents** and upload one policy PDF and one or more vendor contract PDFs.
-2. For each uploaded document, select **Prepare** to create searchable chunks and embeddings. Uploading extracts page text; preparation makes those pages available to retrieval.
-3. Open **New analysis**, select the policy and contract documents, and choose the number of chunks to retrieve per requirement (`top_k`, 1–20).
-4. Start the policy analysis. The UI uses the queued endpoint, receives a saved analysis ID, and polls the persisted batch status while work continues.
-5. Open the completed entry in **Analysis history** to review findings by vendor. Use **Compare evidence** to see citation metadata and extracted page text.
-6. Treat `NEEDS_REVIEW` as an explicit review state. Confirm material findings against the source documents before making legal, procurement, or security decisions.
+1. Upload one policy and one or more vendor contracts in **Documents**.
+2. Select **Prepare** for each document to create chunks and embeddings.
+3. Start **New analysis**, select the policy and contracts, and submit.
+4. Follow the saved job status in **Analysis history**.
+5. Open the analysis comparison to review findings and navigate the source PDFs.
 
-The single-requirement workflow is available separately under **Single-requirement analysis**. It evaluates one supplied requirement and returns its result in the current browser flow; it is not part of the policy-wide analysis history listing.
+For a one-off assessment of a manually entered requirement, use **Single-requirement analysis**. This is separate from policy-wide requirement extraction and saved batch analysis.
 
-## API reference
+The document-processing endpoint replaces chunks for the selected document when reprocessing. Review existing evidence links before reprocessing documents with saved analyses.
 
-All routes are currently unauthenticated. Request/response schemas are also available at `/api/docs` and `/api/openapi.json`.
+## API
+
+All API routes are currently unauthenticated. Interactive documentation is available at http://127.0.0.1:8002/api/docs.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `GET` | `/api/health` | Process liveness check |
-| `GET` | `/api/health/db` | Database connectivity check (`SELECT 1`) |
-| `POST` | `/api/documents/policy` | Upload a policy PDF as multipart form field `file` |
-| `POST` | `/api/documents/contract` | Upload a vendor contract PDF as multipart form field `file` |
-| `GET` | `/api/documents` | List document metadata |
-| `GET` | `/api/documents/{document_id}` | Get document metadata and extracted page text |
-| `POST` | `/api/documents/{document_id}/process` | Create or replace searchable chunks and embeddings for a document |
-| `POST` | `/api/retrieval/search` | Hybrid search for a text query |
-| `POST` | `/api/analyses` | Evaluate one manually supplied requirement against one policy and contract |
-| `POST` | `/api/policy-analyses` | Run a policy-wide analysis synchronously; returns saved detail on success |
-| `POST` | `/api/policy-analyses/jobs` | Create a persisted batch and run it in a FastAPI background task; returns HTTP `202` and an `analysis_id` |
-| `GET` | `/api/policy-analyses` | List persisted policy-analysis summaries (`limit` 1–100, default 50) |
-| `GET` | `/api/policy-analyses/{analysis_id}` | Retrieve batch status, vendor runs, findings, and citations |
+| GET | /api/health | Backend health |
+| GET | /api/health/db | Read-only database connectivity check |
+| POST | /api/documents/policy | Upload a policy PDF |
+| POST | /api/documents/contract | Upload a vendor contract PDF |
+| GET | /api/documents | List document metadata |
+| GET | /api/documents/{document_id} | Read document metadata and extracted pages |
+| POST | /api/documents/{document_id}/process | Prepare or replace document chunks and embeddings |
+| GET | /api/documents/{document_id}/pdf | Retrieve local loopback PDFs or explicitly allowlisted public demo PDFs |
+| POST | /api/retrieval/search | Hybrid evidence search |
+| POST | /api/analyses | Assess one manually supplied requirement |
+| POST | /api/policy-analyses/jobs | Queue a policy-wide analysis |
+| GET | /api/policy-analyses/{analysis_id} | Read saved status, findings, and citations |
 
-### Request examples
+The PDF retrieval endpoint is unauthenticated. In local mode it requires LOCAL_PDF_DOWNLOAD_ENABLED=true and a loopback caller. In public demo mode it serves only UUIDs in PUBLIC_DEMO_PDF_DOCUMENT_IDS. Public mode also scopes document pages and saved analyses to their configured allowlists. Use a separate database containing only approved sample materials; this is not authentication or tenant isolation.
 
-Upload PDFs from the directory containing the files (the field name is `file`):
+For a Linux hosting service that supplies a PORT variable, start the API from backend with `uvicorn app.main:app --host 0.0.0.0 --port $PORT`. Configure the frontend's VITE_API_BASE_URL at build time to the API origin ending in `/api`, and set CORS_ALLOWED_ORIGINS to the exact frontend origin.
 
-```powershell
-curl.exe -F "file=@policy.pdf;type=application/pdf" http://127.0.0.1:8002/api/documents/policy
-curl.exe -F "file=@vendor-contract.pdf;type=application/pdf" http://127.0.0.1:8002/api/documents/contract
-```
+## Tests
 
-Prepare each document using the `id` returned by upload:
+Run backend unit and route tests from the project root, excluding the live test that uses fixed IDs and port 8001:
 
-```powershell
-$documentId = "PASTE_DOCUMENT_ID_FROM_UPLOAD_RESPONSE"
-curl.exe -X POST "http://127.0.0.1:8002/api/documents/$documentId/process"
-```
-
-Search retrieved evidence:
-
-```json
-{
-  "query": "security incident notification within 48 hours",
-  "top_k": 5,
-  "doc_type": "vendor_contract"
-}
-```
-
-Start a policy-wide job:
-
-```json
-{
-  "policy_document_id": "<policy-uuid>",
-  "contract_document_ids": ["<contract-uuid>"],
-  "top_k": 5
-}
-```
-
-The same request body is used by `POST /api/policy-analyses` and `POST /api/policy-analyses/jobs`. For a job, poll `GET /api/policy-analyses/{analysis_id}` until the status is `completed`, `partial`, or `failed`.
-
-Single-requirement request:
-
-```json
-{
-  "policy_document_id": "<policy-uuid>",
-  "contract_document_id": "<contract-uuid>",
-  "requirement_text": "Notify the organization of a covered breach within 48 hours.",
-  "top_k": 5
-}
-```
-
-## Testing
-
-### Backend unit and route tests
-
-Run from the project root. The normal safe command explicitly excludes the live E2E module:
-
-```powershell
+~~~powershell
 backend\.venv\Scripts\python.exe -m pytest backend\tests -v --ignore=backend\tests\test_e2e_live.py
-```
+~~~
 
-### Frontend tests, lint, and production build
+Run frontend checks from frontend:
 
-```powershell
-Set-Location frontend
+~~~powershell
 npm test
 npm run lint
 npm run build
-```
+~~~
 
-### Live integration tests — review before running
+The live integration test can create database records when its target backend is available. Use it only with a reviewed disposable database.
 
-`backend/tests/test_e2e_live.py` targets `127.0.0.1:8001` and uses fixed document IDs. It is skipped only when that backend is unreachable. When the backend is reachable, the module makes multiple policy-analysis POST requests and can create persistent database records; it may also take several minutes. Run it only against a disposable test database after reviewing the IDs and ensuring the selected service is the intended test backend.
+## Limitations and safety
 
-The root-level `e2e_test.ps1` is a legacy runner that also targets port `8001` and writes `e2e_result.txt`. Do not include either live runner in a routine unit-test command or point it at production data.
+- The configured upload limit defaults to 20 MiB. Upload reads the PDF bytes into memory. A recent 50-page synthetic pair analysis timed out during policy analysis, so successful 50-page end-to-end support is not verified.
+- Queued analysis runs in FastAPI's in-process background task and has a 240-second overall limit. It is not a durable job queue; a server restart can interrupt a job. Provider calls also have a shared 120-second stage budget by default.
+- A long policy may require multiple LLM extraction batches. Truncated output can require splitting a batch, adding more provider calls.
+- Scanned/image-only PDFs are rejected; OCR is not implemented. Extraction does not reliably interpret complex tables or all multi-column layouts.
+- Evidence without a verified source mapping is shown as text and is not highlighted. Old pages or chunks may have no word map or offsets until reprocessed.
+- Authentication, authorization, and tenant isolation are not implemented. Keep the unauthenticated API bound to 127.0.0.1; do not expose it to a LAN or the public internet.
+- Results can be incomplete or wrong. Review the original documents before relying on a finding; ClauseGuard is not legal advice.
 
-## Security and privacy
-
-- Authentication and authorization are not implemented. Do not expose this API to the public internet or an untrusted network.
-- The API can return extracted page text and retrieved chunk text. Protect access to the backend and database accordingly.
-- Keep `backend/.env` and provider keys out of source control. Use `backend/.env.example` only as a template.
-- With Ollama, inference is sent to the configured local Ollama service. With an OpenAI-compatible provider, prompts and selected document excerpts are sent to that configured endpoint; confirm its privacy and retention terms before use.
-- The default Windows launcher binds the backend to loopback. Do not change that binding for a shared or public deployment without adding authentication, authorization, transport security, and operational controls.
-
-## Known limitations
-
-- Scanned/image-only PDFs are rejected; OCR is not implemented.
-- PDF ingestion extracts selectable text, not tables or layout semantics. Complex page layouts may need manual review.
-- There is no authentication, authorization, tenant isolation, or user-level audit trail.
-- The queued analysis endpoint uses FastAPI in-process background tasks, not a durable job queue. A backend shutdown during a job can interrupt work; job progress is limited to the persisted overall status.
-- Local Ollama inference on CPU can be slow. Larger policies may require multiple sequential extraction calls; the queued endpoint avoids holding the browser's initial request open but does not make model inference faster.
-- Citation traceability points to extracted text, chunk IDs, and page numbers; the comparison interface does not render or annotate the original PDF.
-- The live E2E tests are coupled to fixed IDs and port `8001`; they are not suitable for a shared or production database.
-- No license file is currently present.
-
-## Future improvements
-
-These are not implemented features:
-
-- Add authentication, roles, tenant isolation, and access auditing before any multi-user deployment.
-- Move long-running analyses to a durable worker queue with explicit progress, cancellation, idempotency, and restart recovery.
-- Add OCR for scanned PDFs and improve extraction for tables and multi-column layouts.
-- Replace fixed-ID live integration tests with isolated fixtures and disposable database setup/teardown.
-- Add CI checks, structured operational dashboards, and release automation.
-- Add a real screenshot set and select a project license.
-
-## License
-
-No `LICENSE` file was found in the project. Select and add a license before publishing a GitHub release. Until then, the repository does not state a license grant; do not assume permission to use, modify, or redistribute it.
+No license file is currently included.

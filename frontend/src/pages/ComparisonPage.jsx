@@ -4,9 +4,11 @@ import { ArrowLeft, BookOpenText, FileText, Info, Quote } from "lucide-react";
 import Notice from "../components/Notice.jsx";
 import PageHeading from "../components/PageHeading.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
+import EvidencePdfViewer from "../components/EvidencePdfViewer.jsx";
 import { api } from "../services/api.js";
 import {
   citationPageNumber,
+  citationPageMetadata,
   comparisonResultFromPersistedFinding,
   findPersistedFinding,
   findUniqueQuoteRange,
@@ -22,6 +24,7 @@ export default function ComparisonPage() {
   const [persistedError, setPersistedError] = useState("");
   const context = useOutletContext() || {};
   const documents = Array.isArray(context.documents) ? context.documents : [];
+  const readOnly = context.readOnly === true;
 
   useEffect(() => {
     let current = true;
@@ -49,6 +52,12 @@ export default function ComparisonPage() {
   const requirement = persistedFinding?.requirement_text || location.state?.requirement;
   const policyCitations = uniqueCitations(result?.policy_citations);
   const contractCitations = uniqueCitations(result?.contract_citations);
+  const policyDocumentId = persistedAnalysis?.policy_document_id
+    ?? result?.policy_document_id
+    ?? null;
+  const contractDocumentId = persistedVendor?.contract_document_id
+    ?? result?.contract_document_id
+    ?? null;
   const [policyIndex, setPolicyIndex] = useState(0);
   const [contractIndex, setContractIndex] = useState(0);
 
@@ -85,7 +94,7 @@ export default function ComparisonPage() {
       <div className="page-stack page-stack-narrow">
         <PageHeading eyebrow="Evidence comparison" title="No analysis to compare" description="The comparison view needs the original analysis response or a saved finding." />
         <Notice variant="info">Open Compare Evidence from a completed requirement result, or open a finding from a saved policy analysis. This route cannot reconstruct a result from missing navigation state alone.</Notice>
-        <Link className="button button-primary self-start" to="/analysis/new">New analysis</Link>
+        {!readOnly && <Link className="button button-primary self-start" to="/analysis/new">New analysis</Link>}
       </div>
     );
   }
@@ -139,6 +148,7 @@ export default function ComparisonPage() {
           onSelect={setPolicyIndex}
           selectedCitation={selectedPolicy}
           documents={documents}
+          expectedDocumentId={policyDocumentId}
         />
         <EvidencePane
           side="contract"
@@ -148,6 +158,7 @@ export default function ComparisonPage() {
           onSelect={setContractIndex}
           selectedCitation={selectedContract}
           documents={documents}
+          expectedDocumentId={contractDocumentId}
         />
       </div>
 
@@ -208,14 +219,15 @@ export default function ComparisonPage() {
         {analysisId
           ? <Link className="button button-outline" to={`/analysis/batches/${analysisId}`}><ArrowLeft size={15} /> Return to result</Link>
           : <Link className="button button-outline" to="/analysis/result" state={{ result, requirement }}><ArrowLeft size={15} /> Return to result</Link>}
-        <Link className="button button-primary" to="/analysis/new">New analysis</Link>
+        {!readOnly && <Link className="button button-primary" to="/analysis/new">New analysis</Link>}
       </div>
     </div>
   );
 }
 
-function EvidencePane({ side, title, citations, selectedIndex, onSelect, selectedCitation, documents }) {
-  const [pageState, setPageState] = useState({ status: "idle", name: "", text: "", message: "" });
+function EvidencePane({ side, title, citations, selectedIndex, onSelect, selectedCitation, documents, expectedDocumentId }) {
+  const [pageState, setPageState] = useState({ status: "idle", name: "", text: "", message: "", document: null });
+  const [pdfPreviewOpen, setPdfPreviewOpen] = useState(false);
   const citation = selectedCitation;
   const quote = typeof citation?.quoted_text === "string" ? citation.quoted_text : "";
   const pageNumber = citationPageNumber(citation);
@@ -228,6 +240,7 @@ function EvidencePane({ side, title, citations, selectedIndex, onSelect, selecte
         name: typeof citation?.document_name === "string" ? citation.document_name : "",
         text: "",
         message: "Source page details are unavailable for this citation.",
+        document: null,
       });
       return () => { current = false; };
     }
@@ -237,6 +250,7 @@ function EvidencePane({ side, title, citations, selectedIndex, onSelect, selecte
       name: typeof citation?.document_name === "string" ? citation.document_name : "",
       text: "",
       message: "",
+      document: null,
     });
     api.getDocument(citation.document_id).then((document) => {
       if (!current) return;
@@ -247,6 +261,7 @@ function EvidencePane({ side, title, citations, selectedIndex, onSelect, selecte
           name: loadedName,
           text: "",
           message: "Source page details are unavailable for this citation.",
+          document,
         });
         return;
       }
@@ -259,6 +274,7 @@ function EvidencePane({ side, title, citations, selectedIndex, onSelect, selecte
         status: hasPageText ? "ready" : "unavailable",
         name: loadedName,
         text: pageText,
+        document,
         message: !page
           ? "The cited page was not present in the document response."
           : "This page has no extracted text available to display.",
@@ -270,6 +286,7 @@ function EvidencePane({ side, title, citations, selectedIndex, onSelect, selecte
         name: typeof citation?.document_name === "string" ? citation.document_name : "",
         text: "",
         message: "Could not load page text. The original citation is still shown below.",
+        document: null,
       });
     });
 
@@ -279,6 +296,11 @@ function EvidencePane({ side, title, citations, selectedIndex, onSelect, selecte
   const quoteStart = findUniqueQuoteRange(pageState.text, quote);
   const documentName = sourceLabel(citation, documents, pageState.name);
   const sideName = side === "policy" ? "Policy" : "Contract";
+  const expectedDocumentMatches = expectedDocumentId != null && citation?.document_id != null
+    && String(expectedDocumentId) === String(citation.document_id);
+  const pageMetadata = expectedDocumentMatches
+    ? citationPageMetadata(pageState.document, expectedDocumentId, citation, pageNumber)
+    : null;
 
   return (
     <section className={`comparison-pane comparison-pane-${side}`} aria-labelledby={`${side}-evidence-heading`}>
@@ -308,7 +330,10 @@ function EvidencePane({ side, title, citations, selectedIndex, onSelect, selecte
                 aria-selected={selectedIndex === index}
                 aria-controls={`${side}-citation-panel`}
                 className={`evidence-tab${selectedIndex === index ? " evidence-tab-active" : ""}`}
-                onClick={() => onSelect(index)}
+                onClick={() => {
+                  onSelect(index);
+                  setPdfPreviewOpen(true);
+                }}
               >
                 <span>{itemPage ? `Page ${itemPage}` : "Page unavailable"}</span>
                 <small>{index + 1} / {citations.length}</small>
@@ -347,8 +372,28 @@ function EvidencePane({ side, title, citations, selectedIndex, onSelect, selecte
               {pageState.status === "ready" && quote && quoteStart < 0 && (
                 <p className="match-note">The returned quote could not be located exactly once in this extracted page, so no text range is highlighted.</p>
               )}
-              <p className="extracted-source-note">Extracted page text only. The backend does not expose original PDF bytes; neutral highlighting locates an exact quote and does not classify its compliance meaning.</p>
+              <p className="extracted-source-note">The extracted text view retains its existing exact-quote behavior. Original PDF highlights below require validated offsets and stored word coordinates.</p>
             </div>
+
+            <details className="comparison-pdf-preview" onToggle={(event) => setPdfPreviewOpen(event.currentTarget.open)}>
+              <summary>Open original {sideName.toLowerCase()} PDF and validated highlight</summary>
+              {pdfPreviewOpen && (!expectedDocumentMatches ? (
+                <p className="comparison-pdf-fallback" role="status">The citation does not identify the expected {sideName.toLowerCase()} document, so its PDF cannot be matched safely.</p>
+              ) : !pageNumber ? (
+                <p className="comparison-pdf-fallback" role="status">This citation has no valid page number. Its quote is shown above; no PDF page was selected.</p>
+              ) : (
+                <EvidencePdfViewer
+                  className={`evidence-pdf-${side}`}
+                  documentId={expectedDocumentId}
+                  documentName={documentName}
+                  selectedPageNumber={pageNumber}
+                  rawText={pageMetadata?.raw_text}
+                  wordMap={pageMetadata?.word_map}
+                  pageGeometry={pageMetadata?.page_geometry}
+                  evidence={citation}
+                />
+              ))}
+            </details>
           </div>
         </>
       )}

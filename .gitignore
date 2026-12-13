@@ -39,6 +39,7 @@ Thumbs.db
 /backend/test_artifacts/
 /backend/*.log
 /backend/*.txt
+!/backend/requirements.txt
 /backend/diagnose_*.py
 # Local diagnostic scripts (review before publishing)
 /diagnose_local_llm.ps1

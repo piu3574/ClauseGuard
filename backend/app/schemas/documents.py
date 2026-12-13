@@ -21,6 +21,10 @@ class DocumentPageResponse(BaseModel):
     document_id: UUID
     page_number: int
     raw_text: str
+    # Coordinate metadata is nullable for pages stored before word-level
+    # extraction was enabled. Locations remain null when alignment was unsure.
+    word_map: list[dict] | None = None
+    page_geometry: dict | None = None
 
 
 class DocumentResponse(BaseModel):

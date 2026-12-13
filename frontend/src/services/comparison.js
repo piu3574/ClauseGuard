@@ -25,6 +25,16 @@ export function citationPageNumber(citation) {
   return Number.isInteger(page) && page > 0 ? page : null;
 }
 
+export function citationPageMetadata(document, expectedDocumentId, citation, pageNumber) {
+  if (!document || expectedDocumentId == null || citation?.document_id == null) return null;
+  if (String(document.id) !== String(expectedDocumentId)
+    || String(citation.document_id) !== String(expectedDocumentId)
+    || citationPageNumber(citation) !== pageNumber
+    || !Number.isInteger(pageNumber) || pageNumber < 1
+    || !Array.isArray(document.pages)) return null;
+  return document.pages.find((page) => page?.page_number === pageNumber) || null;
+}
+
 export function sourceLabel(citation, documents = [], loadedName) {
   if (typeof loadedName === "string" && loadedName.trim()) return loadedName;
   const listed = Array.isArray(documents)

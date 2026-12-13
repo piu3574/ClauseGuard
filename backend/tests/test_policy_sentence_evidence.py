@@ -156,4 +156,45 @@ def test_invalid_model_response_is_rejected(bad_item):
 
 def test_sentence_splitter_keeps_abbreviations_and_returns_source_slices():
     source = "Use e.g. AES-256. Notify within 48 hours."
-    assert _split_source_sentences(source) == ["Use e.g. AES-256.", "Notify within 48 hours."]
+    spans = _split_source_sentences(source)
+    assert [item[0] for item in spans] == ["Use e.g. AES-256.", "Notify within 48 hours."]
+    assert all(source[start:end] == text for text, start, end in spans)
+
+
+def test_sentence_offsets_convert_from_chunk_to_page_offsets():
+    from app.services.policy_analysis import _extract_explicit_policy_requirements
+
+    source = "Header. The vendor must retain records for seven years. Footer."
+    chunk = _chunk(source)
+    chunk.start_offset = 125
+    chunk.end_offset = 125 + len(source)
+    requirement = next(
+        item for item in _extract_explicit_policy_requirements([chunk])
+        if "retain records" in item.text
+    )
+    evidence = requirement.sources[0]
+    expected_start = 125 + source.index("The vendor must")
+    assert evidence.start_offset == expected_start
+    assert evidence.end_offset == expected_start + len(evidence.quote)
+
+
+def test_missing_chunk_offsets_leave_policy_location_unavailable():
+    from app.services.policy_analysis import _extract_explicit_policy_requirements
+
+    chunk = _chunk("The vendor must retain records for seven years.")
+    source = next(iter(_extract_explicit_policy_requirements([chunk]))).sources[0]
+    assert source.start_offset is None
+    assert source.end_offset is None
+
+
+def test_repeated_sentences_keep_distinct_offsets_without_string_search():
+    from app.services.policy_analysis import _extract_explicit_policy_requirements
+
+    sentence = "The vendor must retain records for seven years."
+    source_text = f"{sentence} {sentence}"
+    chunk = _chunk(source_text)
+    chunk.start_offset = 30
+    chunk.end_offset = 30 + len(source_text)
+    requirement = next(iter(_extract_explicit_policy_requirements([chunk])))
+    locations = [item.start_offset for item in requirement.sources]
+    assert locations == [30, 30 + len(sentence) + 1]

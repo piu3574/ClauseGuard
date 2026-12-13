@@ -1,0 +1,27 @@
+# ClauseGuard backend dependencies
+# Pin exact versions for reproducibility.
+
+# Web framework
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+
+# Database
+sqlalchemy==2.0.35
+psycopg[binary]==3.2.1          # async-compatible PostgreSQL driver
+
+# Configuration
+pydantic-settings==2.5.2
+
+# PDF extraction
+pymupdf==1.24.11
+
+# Embeddings
+sentence-transformers==3.1.1
+pgvector==0.3.6
+
+# Testing
+pytest==8.3.3
+pytest-asyncio==0.24.0
+httpx==0.28.1                   # ASGI test client and google-genai transport dependency
+python-multipart==0.0.12        # required by FastAPI for UploadFile / form data
+google-genai==2.9.0             # official SDK; latest line compatible with Python 3.10

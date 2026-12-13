@@ -11,7 +11,7 @@ function formatDate(value) {
 }
 
 export default function DocumentsPage() {
-  const { documents, documentsStatus, documentsError, refreshDocuments } = useOutletContext();
+  const { documents, documentsStatus, documentsError, refreshDocuments, readOnly } = useOutletContext();
   const [kind, setKind] = useState("policy");
   const [file, setFile] = useState(null);
   const [uploading, setUploading] = useState(false);
@@ -56,14 +56,16 @@ export default function DocumentsPage() {
       <PageHeading
         eyebrow="Source library"
         title="Documents"
-        description="Upload policy and contract PDFs, then prepare them for evidence retrieval."
-        action={<Link className="button button-primary" to="/analysis/new"><ArrowRight size={16} /> Start analysis</Link>}
+        description={readOnly ? "Browse the preloaded policy and contract PDFs." : "Upload policy and contract PDFs, then prepare them for evidence retrieval."}
+        action={!readOnly && <Link className="button button-primary" to="/analysis/new"><ArrowRight size={16} /> Start analysis</Link>}
       />
+
+      {readOnly && <Notice variant="info">This public demo is read-only. Uploading and document preparation are disabled.</Notice>}
 
       {notice && <Notice variant={notice.variant} onDismiss={() => setNotice(null)}>{notice.message}</Notice>}
       {documentsError && <Notice variant="error">{documentsError}</Notice>}
 
-      <section className="upload-layout" aria-labelledby="upload-heading">
+      {!readOnly && <section className="upload-layout" aria-labelledby="upload-heading">
         <div className="upload-intro">
           <p className="eyebrow">Add source</p>
           <h2 id="upload-heading">Bring a document into the review.</h2>
@@ -90,7 +92,7 @@ export default function DocumentsPage() {
             </button>
           </div>
         </form>
-      </section>
+      </section>}
 
       <section className="library-section" aria-labelledby="library-heading">
         <div className="section-heading-row">
@@ -108,7 +110,7 @@ export default function DocumentsPage() {
           <div className="empty-panel empty-panel-compact">
             <div className="empty-symbol"><FileText size={21} /></div>
             <h3>No documents yet</h3>
-            <p>Upload a policy and a vendor contract above. Your sources will appear here when saved by the backend.</p>
+            <p>{readOnly ? "No approved demo documents are available." : "Upload a policy and a vendor contract above. Your sources will appear here when saved by the backend."}</p>
           </div>
         ) : (
           <div className="library-list">
@@ -120,9 +122,9 @@ export default function DocumentsPage() {
                   <span>{document.page_count ?? "—"} pages <span aria-hidden="true">·</span> Added {formatDate(document.uploaded_at)}</span>
                 </div>
                 <span className={`type-pill ${document.doc_type === "policy" ? "type-policy" : "type-contract"}`}>{document.doc_type === "policy" ? "Policy" : "Contract"}</span>
-                <button className="button button-outline process-button" type="button" onClick={() => handleProcess(document)} disabled={Boolean(processingId)}>
+                {!readOnly && <button className="button button-outline process-button" type="button" onClick={() => handleProcess(document)} disabled={Boolean(processingId)}>
                   {processingId === document.id ? <><span className="spinner" /> Processing</> : <><Workflow size={15} /> Prepare</>}
-                </button>
+                </button>}
               </article>
             ))}
           </div>

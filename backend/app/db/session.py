@@ -8,6 +8,8 @@ configuration rather than crashing at import time.
 
 from __future__ import annotations
 
+import sys
+import asyncio
 from typing import AsyncGenerator
 
 from sqlalchemy.ext.asyncio import (
@@ -40,6 +42,14 @@ def get_engine() -> AsyncEngine:
 
     if _engine is not None:
         return _engine
+
+    if sys.platform == "win32":
+        try:
+            asyncio.get_event_loop_policy()
+        except RuntimeError:
+            # No loop policy in this thread yet — common in some uvicorn workers
+            pass
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
     settings = get_settings()
     if not settings.database_url:

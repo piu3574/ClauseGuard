@@ -55,7 +55,7 @@ export default function NewAnalysisPage() {
 
   return (
     <div className="page-stack page-stack-narrow">
-      <Link className="back-link" to="/"><ArrowLeft size={15} /> Overview</Link>
+      <Link className="back-link" to="/app"><ArrowLeft size={15} /> Overview</Link>
       <PageHeading eyebrow="New assessment" title="Evaluate a requirement" description="Choose source documents and state the obligation you want to assess." />
 
       {error && <Notice variant="error">{error}</Notice>}

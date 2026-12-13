@@ -1,8 +1,8 @@
 """
 SQLAlchemy ORM models.
 
-Column names match the existing schema in migrations/001_initial_schema.sql
-exactly — do not rename columns here without a corresponding SQL migration.
+Column names match the schema defined by the ordered migrations in
+backend/migrations — do not rename columns without a corresponding migration.
 """
 
 from __future__ import annotations
@@ -123,6 +123,10 @@ class DocumentPage(Base):
     )
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
     raw_text: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    # One entry per PyMuPDF word; bbox and offsets are null when exact alignment
+    # to raw_text could not be established without guessing.
+    word_map: Mapped[list[dict] | None] = mapped_column(JSONB)
+    page_geometry: Mapped[dict | None] = mapped_column(JSONB)
 
     # relationships
     document: Mapped[Document] = relationship("Document", back_populates="pages")
@@ -174,7 +178,15 @@ class PolicyRequirement(Base):
 
 class PolicyChunk(Base):
     __tablename__ = "policy_chunks"
-    __table_args__ = (UniqueConstraint("document_id", "page_number", "chunk_index"),)
+    __table_args__ = (
+        UniqueConstraint("document_id", "page_number", "chunk_index"),
+        CheckConstraint(
+            "(start_offset IS NULL AND end_offset IS NULL) OR "
+            "(start_offset IS NOT NULL AND end_offset IS NOT NULL AND "
+            "start_offset >= 0 AND end_offset > start_offset)",
+            name="ck_policy_chunks_source_offsets",
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
@@ -193,6 +205,9 @@ class PolicyChunk(Base):
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     chunk_text: Mapped[str] = mapped_column(Text, nullable=False)
+    # Half-open offsets into DocumentPage.raw_text; nullable for legacy chunks.
+    start_offset: Mapped[int | None] = mapped_column(Integer)
+    end_offset: Mapped[int | None] = mapped_column(Integer)
     # Vector column — pgvector VECTOR(384); falls back to Text if pgvector not installed
     embedding: Mapped[list | None] = mapped_column(Vector(384), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -387,6 +402,23 @@ class Finding(Base):
 
 class EvidenceLink(Base):
     __tablename__ = "evidence_links"
+    __table_args__ = (
+        CheckConstraint(
+            "(start_offset IS NULL AND end_offset IS NULL) OR "
+            "(start_offset IS NOT NULL AND end_offset IS NOT NULL AND "
+            "start_offset >= 0 AND end_offset > start_offset)",
+            name="ck_evidence_links_source_offsets",
+        ),
+        CheckConstraint(
+            "mapping_status IN ('VALIDATED', 'UNAVAILABLE', 'INVALID')",
+            name="ck_evidence_links_mapping_status",
+        ),
+        CheckConstraint(
+            "(mapping_status = 'VALIDATED' AND start_offset IS NOT NULL AND end_offset IS NOT NULL) OR "
+            "(mapping_status IN ('UNAVAILABLE', 'INVALID') AND start_offset IS NULL AND end_offset IS NULL)",
+            name="ck_evidence_links_mapping_offsets",
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True,
@@ -409,6 +441,11 @@ class EvidenceLink(Base):
     )
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
     passage_text: Mapped[str] = mapped_column(Text, nullable=False)
+    start_offset: Mapped[int | None] = mapped_column(Integer)
+    end_offset: Mapped[int | None] = mapped_column(Integer)
+    mapping_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="UNAVAILABLE"
+    )
     similarity_score: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

@@ -53,6 +53,15 @@ class EmbeddingProvider(abc.ABC):
     def dims(self) -> int:
         """Number of dimensions produced by this provider."""
 
+    def count_tokens(self, text: str) -> int:
+        """Count model input tokens, including special tokens when available."""
+        raise NotImplementedError("This embedding provider does not expose its tokenizer.")
+
+    @property
+    def max_sequence_length(self) -> int | None:
+        """Maximum input length before the provider truncates, if known."""
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Default provider: local sentence-transformers
@@ -111,6 +120,17 @@ class SentenceTransformerEmbedder(EmbeddingProvider):
             normalize_embeddings=True,  # unit vectors → cosine sim = dot product
         )
         return vectors.astype(np.float32)
+
+    def count_tokens(self, text: str) -> int:
+        """Count with the same local tokenizer used by all-MiniLM-L6-v2."""
+        tokenizer = getattr(self._model, "tokenizer", None)
+        if tokenizer is None:
+            raise RuntimeError("Sentence Transformers did not expose its tokenizer.")
+        return len(tokenizer.encode(text, add_special_tokens=True, truncation=False))
+
+    @property
+    def max_sequence_length(self) -> int:
+        return int(self._model.max_seq_length)
 
 
 # ---------------------------------------------------------------------------

@@ -94,6 +94,29 @@ async def test_ollama_response_carries_metadata():
 
 
 @pytest.mark.asyncio
+async def test_ollama_logs_token_and_generation_timing_metrics(caplog):
+    body = _good_body("reply")
+    body.update({
+        "prompt_eval_count": 120,
+        "eval_count": 40,
+        "total_duration": 2_000_000_000,
+        "load_duration": 200_000_000,
+        "prompt_eval_duration": 800_000_000,
+        "eval_duration": 1_000_000_000,
+    })
+    caplog.set_level("INFO", logger="app.services.llm_provider")
+    with patch(
+        "app.services.llm_provider.httpx.AsyncClient",
+        return_value=_make_client(_make_response(body)),
+    ):
+        await _provider().chat("system", "user")
+
+    assert "prompt_tokens=120 output_tokens=40" in caplog.text
+    assert "total_seconds=2.000" in caplog.text
+    assert "generation_seconds=1.000" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_ollama_forwards_max_tokens_as_num_predict():
     resp = _make_response(_good_body("reply"))
     client = _make_client(resp)
@@ -265,11 +288,13 @@ def test_get_llm_provider_returns_ollama_when_configured():
     get_settings.cache_clear()
     get_llm_provider.cache_clear()
 
+    # This exercises the legacy alias; the preferred LLM_PROVIDER variable
+    # must be absent so ambient developer settings cannot override the test.
     with patch.dict("os.environ", {
         "LLM_PROVIDER_TYPE": "ollama",
         "OLLAMA_MODEL": "qwen2.5:3b",
         "OLLAMA_BASE_URL": "http://localhost:11434",
-    }):
+    }, clear=True):
         get_settings.cache_clear()
         get_llm_provider.cache_clear()
         provider = get_llm_provider()
@@ -287,11 +312,12 @@ def test_get_llm_provider_returns_openai_compatible_by_default():
     get_settings.cache_clear()
     get_llm_provider.cache_clear()
 
+    # Keep the preferred alias unset to verify LLM_PROVIDER_TYPE compatibility.
     with patch.dict("os.environ", {
         "LLM_PROVIDER_TYPE": "openai_compatible",
         "LLM_API_KEY": "test-key",
         "LLM_MODEL": "gpt-4o-mini",
-    }):
+    }, clear=True):
         get_settings.cache_clear()
         get_llm_provider.cache_clear()
         provider = get_llm_provider()

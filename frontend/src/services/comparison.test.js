@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   citationPageNumber,
+  citationPageMetadata,
   comparisonResultFromPersistedFinding,
   findPersistedFinding,
   findUniqueQuoteRange,
@@ -40,6 +41,25 @@ test("keeps citation page numbers only when they are positive integers", () => {
   assert.equal(citationPageNumber({ page_number: 0 }), null);
   assert.equal(citationPageNumber({ page_number: 2.5 }), null);
   assert.equal(citationPageNumber({}), null);
+});
+
+test("loads metadata only from the citation's expected source document and page", () => {
+  const document = {
+    id: "policy-1",
+    pages: [
+      { page_number: 1, raw_text: "policy page" },
+      { page_number: 2, raw_text: "selected policy page", word_map: [{ start_offset: 0, end_offset: 8 }] },
+    ],
+  };
+  const citation = { document_id: "policy-1", page_number: 2 };
+
+  assert.equal(citationPageMetadata(document, "policy-1", citation, 2), document.pages[1]);
+  assert.equal(citationPageMetadata(document, "contract-9", citation, 2), null);
+  assert.equal(citationPageMetadata({ ...document, id: "contract-9" }, "policy-1", citation, 2), null);
+  assert.equal(citationPageMetadata(document, "policy-1", { ...citation, page_number: 1 }, 2), null);
+  assert.equal(citationPageMetadata(document, "policy-1", citation, null), null);
+  assert.equal(citationPageMetadata({ ...document, pages: [] }, "policy-1", citation, 2), null);
+  assert.equal(citationPageMetadata(document, null, citation, 2), null);
 });
 
 test("prefers loaded and listed document names before citation metadata", () => {

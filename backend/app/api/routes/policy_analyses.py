@@ -16,6 +16,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings, parse_uuid_allowlist
 from app.db.models import AnalysisBatch, Document, DocumentType, PolicyChunk
 from app.db.session import get_engine, get_session
 from app.schemas.compliance import (
@@ -34,6 +35,20 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 router = APIRouter(prefix="/policy-analyses", tags=["policy analyses"])
 logger = logging.getLogger(__name__)
 ANALYSIS_TIMEOUT_SECONDS = 240
+_async_session_factory = None
+
+
+def _get_async_session_factory():
+    """Create the background-job session factory only when a job is run.
+
+    Keeping engine creation out of module import lets liveness and public,
+    read-only routes start without database configuration. Database-backed
+    operations still call ``get_engine()`` and surface configuration errors.
+    """
+    global _async_session_factory
+    if _async_session_factory is None:
+        _async_session_factory = async_sessionmaker(get_engine(), expire_on_commit=False)
+    return _async_session_factory
 
 
 async def _run_policy_analysis_job(
@@ -43,21 +58,30 @@ async def _run_policy_analysis_job(
     top_k: int,
 ) -> None:
     """Run a queued analysis outside the HTTP request with its own session."""
+    job_started = perf_counter()
     try:
-        session_factory = async_sessionmaker(get_engine(), expire_on_commit=False)
-        async with session_factory() as session:
-            await create_policy_analysis(
-                policy_document_id=policy_document_id,
-                contract_document_ids=contract_document_ids,
-                top_k=top_k,
-                session=session,
-                batch_id=analysis_id,
+        async with _get_async_session_factory() as session:
+            analysis_id = await asyncio.wait_for(
+                create_policy_analysis(
+                    policy_document_id=policy_document_id,
+                    contract_document_ids=contract_document_ids,
+                    top_k=top_k,
+                    session=session,
+                    batch_id=analysis_id,
+                ),
+                timeout=ANALYSIS_TIMEOUT_SECONDS,
             )
+            commit_started = perf_counter()
             await session.commit()
+            logger.info(
+                "Queued policy analysis job completed analysis_id=%s commit_seconds=%.2f "
+                "total_elapsed_seconds=%.2f",
+                analysis_id, perf_counter() - commit_started,
+                perf_counter() - job_started,
+            )
     except Exception as exc:
         try:
-            session_factory = async_sessionmaker(get_engine(), expire_on_commit=False)
-            async with session_factory() as status_session:
+            async with _async_session_factory() as status_session:
                 batch = await status_session.get(AnalysisBatch, analysis_id)
                 if batch is not None and batch.status == "running":
                     batch.status = "failed"
@@ -275,7 +299,35 @@ async def list_analyses(
     session: AsyncSession = Depends(get_session),
 ) -> list[PolicyAnalysisSummary]:
     items = await list_policy_analyses(session, limit=limit)
+    settings = get_settings()
+    if settings.public_demo_read_only:
+        allowed_analyses = parse_uuid_allowlist(
+            settings.public_demo_analysis_ids, "PUBLIC_DEMO_ANALYSIS_IDS"
+        )
+        allowed_documents = parse_uuid_allowlist(
+            settings.public_demo_pdf_document_ids, "PUBLIC_DEMO_PDF_DOCUMENT_IDS"
+        )
+        items = [
+            item for item in items
+            if item["analysis_id"] in allowed_analyses
+            and item["policy_document_id"] in allowed_documents
+        ]
     return [PolicyAnalysisSummary.model_validate(item) for item in items]
+
+
+def _analysis_sources_are_public(detail: dict[str, Any], allowed_documents: frozenset[UUID]) -> bool:
+    """Only expose saved analyses whose every source is an approved demo PDF."""
+    if detail.get("policy_document_id") not in allowed_documents:
+        return False
+    for vendor in detail.get("vendors", []):
+        if vendor.get("contract_document_id") not in allowed_documents:
+            return False
+        for finding in vendor.get("findings", []):
+            for key in ("policy_citations", "contract_citations"):
+                for citation in finding.get(key, []):
+                    if citation.get("document_id") not in allowed_documents:
+                        return False
+    return True
 
 
 @router.get(
@@ -287,7 +339,21 @@ async def get_analysis(
     analysis_id: UUID,
     session: AsyncSession = Depends(get_session),
 ) -> PolicyAnalysisDetailOut:
+    settings = get_settings()
+    if settings.public_demo_read_only:
+        allowed_analyses = parse_uuid_allowlist(
+            settings.public_demo_analysis_ids, "PUBLIC_DEMO_ANALYSIS_IDS"
+        )
+        if analysis_id not in allowed_analyses:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy analysis not found.")
+
     detail = await get_policy_analysis_detail(session, analysis_id)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy analysis not found.")
+    if settings.public_demo_read_only:
+        allowed_documents = parse_uuid_allowlist(
+            settings.public_demo_pdf_document_ids, "PUBLIC_DEMO_PDF_DOCUMENT_IDS"
+        )
+        if not _analysis_sources_are_public(detail, allowed_documents):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy analysis not found.")
     return PolicyAnalysisDetailOut.model_validate(detail)

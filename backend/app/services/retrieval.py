@@ -68,6 +68,8 @@ class RetrievalResult:
     semantic_rank: int | None   # 1-based rank from vector search (None if absent)
     fts_rank: int | None        # 1-based rank from full-text search (None if absent)
     cosine_distance: float | None  # raw pgvector distance (lower = more similar)
+    start_offset: int | None = None
+    end_offset: int | None = None
 
 
 @dataclass
@@ -80,6 +82,8 @@ class _RawHit:
     chunk_index: int
     chunk_text: str
     score: float    # cosine_distance for semantic; ts_rank for FTS
+    start_offset: int | None = None
+    end_offset: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +98,8 @@ async def hybrid_search(
     embedder: EmbeddingProvider | None = None,
     document_id_filter: UUID | None = None,
     query_embedding: np.ndarray | list[float] | None = None,
+    validate_document_coverage: bool = True,
+    fts_query: str | None = None,
 ) -> list[RetrievalResult]:
     """
     Perform hybrid retrieval and return RRF-merged results.
@@ -119,7 +125,8 @@ async def hybrid_search(
     # NULL vectors are omitted by vector search; for a scoped analysis this
     # would otherwise make incomplete indexing look like absent evidence.
     retrieval_started = perf_counter()
-    if document_id_filter is not None:
+    if document_id_filter is not None and validate_document_coverage:
+        coverage_started = perf_counter()
         coverage = await session.execute(text("""
             SELECT COUNT(*) AS total_chunks,
                    COUNT(*) FILTER (WHERE pc.embedding IS NULL) AS missing_embeddings
@@ -137,6 +144,10 @@ async def hybrid_search(
                 f"Document {document_id_filter} has {missing_embeddings} of {total_chunks} "
                 "chunks without embeddings; retrieval is incomplete."
             )
+        logger.info(
+            "Retrieval document coverage validated chunk_count=%s elapsed_seconds=%.2f",
+            total_chunks, perf_counter() - coverage_started,
+        )
 
     fetch_k = top_k * _FETCH_MULTIPLIER
 
@@ -170,12 +181,28 @@ async def hybrid_search(
         )
     query_vector = query_vector.astype(np.float32, copy=False)
 
+    semantic_started = perf_counter()
     semantic_hits = await _semantic_search(
         session, fetch_k, doc_type_filter, query_vector, document_id_filter
     )
-    fts_hits = await _fts_search(query, session, fetch_k, doc_type_filter, document_id_filter)
+    logger.info(
+        "Semantic retrieval completed hit_count=%s elapsed_seconds=%.2f",
+        len(semantic_hits), perf_counter() - semantic_started,
+    )
+    fts_started = perf_counter()
+    fts_hits = await _fts_search(fts_query or query, session, fetch_k, doc_type_filter, document_id_filter)
+    logger.info(
+        "Full-text retrieval completed hit_count=%s elapsed_seconds=%.2f",
+        len(fts_hits), perf_counter() - fts_started,
+    )
 
+    rrf_started = perf_counter()
     results = _rrf_merge(semantic_hits, fts_hits, top_k)
+    logger.info(
+        "RRF ranking completed candidate_count=%s result_count=%s elapsed_seconds=%.4f",
+        len({item.chunk_id for item in semantic_hits + fts_hits}),
+        len(results), perf_counter() - rrf_started,
+    )
     logger.info(
         "Evidence retrieval finished semantic_hit_count=%s fts_hit_count=%s result_count=%s elapsed_seconds=%.2f",
         len(semantic_hits), len(fts_hits), len(results), perf_counter() - retrieval_started,
@@ -234,6 +261,8 @@ async def _semantic_search(
             pc.page_number,
             pc.chunk_index,
             pc.chunk_text,
+            pc.start_offset,
+            pc.end_offset,
             (pc.embedding <=> :vec) AS cosine_distance
         FROM policy_chunks pc
         JOIN documents d ON d.id = pc.document_id
@@ -255,6 +284,8 @@ async def _semantic_search(
             chunk_index=row["chunk_index"],
             chunk_text=row["chunk_text"],
             score=float(row["cosine_distance"]),
+            start_offset=row.get("start_offset"),
+            end_offset=row.get("end_offset"),
         )
         for row in rows
     ]
@@ -336,6 +367,8 @@ async def _fts_search(
             pc.page_number,
             pc.chunk_index,
             pc.chunk_text,
+            pc.start_offset,
+            pc.end_offset,
             ts_rank(pc.fts_vector, q.tsq) AS ts_rank_score
         FROM policy_chunks pc
         JOIN documents d ON d.id = pc.document_id
@@ -368,6 +401,8 @@ async def _fts_search(
             chunk_index=row["chunk_index"],
             chunk_text=row["chunk_text"],
             score=float(row["ts_rank_score"]),
+            start_offset=row.get("start_offset"),
+            end_offset=row.get("end_offset"),
         )
         for row in rows
     ]
@@ -427,6 +462,8 @@ def _rrf_merge(
                 semantic_rank=sem_entry[0] if sem_entry else None,
                 fts_rank=fts_entry[0] if fts_entry else None,
                 cosine_distance=sem_entry[1].score if sem_entry else None,
+                start_offset=raw.start_offset,
+                end_offset=raw.end_offset,
             )
         )
 

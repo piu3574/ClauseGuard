@@ -30,7 +30,7 @@ export default function AnalysisResultPage() {
   return (
     <div className="page-stack">
       <div className="result-topline">
-        <Link className="back-link" to="/"><ArrowLeft size={15} /> Overview</Link>
+        <Link className="back-link" to="/app"><ArrowLeft size={15} /> Overview</Link>
         <Link className="button button-primary" to="/analysis/new"><RotateCcw size={15} /> New analysis</Link>
       </div>
 

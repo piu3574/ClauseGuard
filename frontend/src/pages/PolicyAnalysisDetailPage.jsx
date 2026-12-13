@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useOutletContext, useParams } from "react-router-dom";
-import { ArrowLeft, ArrowRight, RefreshCw, Search } from "lucide-react";
+import { ArrowLeft, ArrowRight, RefreshCw, Search, Columns2 } from "lucide-react";
 import Notice from "../components/Notice.jsx";
 import PageHeading from "../components/PageHeading.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
 import { api } from "../services/api.js";
 import { filterFindings, findingComparisonHref } from "../services/analysisFilters.js";
+import { shouldPollAnalysis } from "../services/analysisStatus.js";
 
 const STATUS_OPTIONS = ["COMPLIANT", "PARTIAL", "NEEDS_REVIEW", "NON_COMPLIANT"];
 const SEVERITY_OPTIONS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNASSESSED"];
@@ -48,7 +49,7 @@ export default function PolicyAnalysisDetailPage() {
   useEffect(() => { loadAnalysis(); }, [loadAnalysis]);
 
   useEffect(() => {
-    if (analysis?.status !== "running") return undefined;
+    if (!shouldPollAnalysis(analysis?.status)) return undefined;
     let active = true;
     const timer = window.setInterval(async () => {
       try {
@@ -92,7 +93,7 @@ export default function PolicyAnalysisDetailPage() {
   return (
     <div className="page-stack">
       <div className="result-topline">
-        <Link className="back-link" to="/"><ArrowLeft size={15} /> Overview</Link>
+        <Link className="back-link" to="/app"><ArrowLeft size={15} /> Overview</Link>
         <span className={`batch-status batch-${analysis.status}`}>{analysis.status}</span>
       </div>
       <PageHeading
@@ -105,9 +106,14 @@ export default function PolicyAnalysisDetailPage() {
       />
       <p className="policy-analysis-created">Saved {formatCreatedAt(analysis.created_at)}</p>
 
-      {analysis.status !== "completed" && <Notice variant={analysis.status === "failed" ? "error" : "info"}>{analysis.status === "running" ? "Analysis is still processing. This page refreshes automatically and your saved result will appear here." : `Analysis status: ${analysis.status}. Failed vendor runs remain visible below with their failure state.`}{analysis.error_message ? ` ${analysis.error_message}` : ""}</Notice>}
+      {analysis.status !== "completed" && <Notice variant={analysis.status === "failed" ? "error" : "info"}>{analysis.status === "running" ? "Analysis is still processing. This page refreshes automatically and your saved result will appear here." : analysis.status === "partial" ? "Analysis finished with some assessments unavailable. Successful and deterministic findings are preserved; failed assessments are marked for review." : "Analysis did not complete successfully. Any saved findings remain available below."}{analysis.error_message ? ` ${analysis.error_message}` : ""}</Notice>}
 
       <SummaryMetrics counts={analysis.counts} />
+
+      <div className="analysis-comparison-entry">
+        <div><strong>Review the source PDFs together</strong><p>Browse every finding and navigate between its policy and contract evidence.</p></div>
+        <Link className="button button-outline" to={`/analysis/batches/${analysisId}/compare`}><Columns2 size={15} /> View comparisons</Link>
+      </div>
 
       <section className="finding-filter-section" aria-label="Filter findings">
         <label className="filter-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search requirements, gaps, or vendors" aria-label="Search findings" /></label>
@@ -120,7 +126,7 @@ export default function PolicyAnalysisDetailPage() {
       <section className="finding-list-section" aria-labelledby="finding-list-title">
         <div className="section-heading-row"><div><p className="eyebrow">Evidence-backed findings</p><h2 id="finding-list-title" className="section-title">Requirements ({filtered.length})</h2></div></div>
         {vendors.filter((vendor) => vendor.status === "failed").map((vendor) => (
-          <Notice key={vendor.analysis_run_id} variant="error">{vendor.contract_name}: this vendor run failed. No compliance findings were inferred.</Notice>
+          <Notice key={vendor.analysis_run_id} variant="error">{vendor.contract_name}: this vendor run could not complete all assessments. {vendor.findings?.length ? `${vendor.findings.length} saved findings remain available for review; failed model responses were not treated as compliant.` : "No findings were saved for this run."}</Notice>
         ))}
         {filtered.length ? (
           <div className="policy-finding-list">
@@ -159,15 +165,36 @@ function SummaryMetrics({ counts = {} }) {
 }
 
 function FindingRow({ finding, analysisId }) {
+  const status = finding.compliance_status || "NEEDS_REVIEW";
+  const policyCitations = Array.isArray(finding.policy_citations) ? finding.policy_citations : [];
+  const contractCitations = Array.isArray(finding.contract_citations) ? finding.contract_citations : [];
+  const hasReviewerGuidance = status !== "COMPLIANT" && Boolean(finding.recommended_action);
   return (
     <article className="policy-finding-row">
       <div className="policy-finding-main">
-        <div className="policy-finding-badges"><StatusBadge verdict={finding.compliance_status} /><span className={`risk-pill risk-${finding.severity.toLowerCase()}`}>{finding.severity}</span><span className="category-pill">{finding.risk_category}</span></div>
+        <div className="policy-finding-badges"><StatusBadge verdict={status} />{finding.severity && <span className={`risk-pill risk-${String(finding.severity).toLowerCase()}`}>{finding.severity} risk</span>}{finding.risk_category && <span className="category-pill">{finding.risk_category}</span>}</div>
+        <p className="finding-section-kicker">Policy requirement</p>
         <h3>{finding.requirement_text || "Requirement text unavailable"}</h3>
-        <p>{finding.gap_summary || finding.explanation || "No assessment details were returned."}</p>
-        <div className="policy-finding-meta"><span>{finding.contract_name}</span><span>{(finding.policy_citations || []).length + (finding.contract_citations || []).length} citations</span><span>{finding.method}</span></div>
+        <div className="finding-readable-summary">
+          <section className="finding-summary-block"><h4>Contract interpretation</h4><p>{finding.contract_commitment || "No clear contract commitment was identified."}</p></section>
+          <section className="finding-summary-block"><h4>Why this status</h4><p>{finding.explanation || finding.gap_summary || "No explanation was returned."}</p></section>
+        </div>
+        <div className="finding-evidence-grid">
+          <EvidenceSummary title="Policy evidence" citations={policyCitations} empty="No policy evidence was attached." />
+          <EvidenceSummary title="Contract evidence" citations={contractCitations} empty="No relevant contract evidence was returned. This is not proof that the contract contains no such clause." />
+        </div>
+        {hasReviewerGuidance && <p className="finding-review-guidance"><strong>Reviewer guidance</strong>{finding.recommended_action}</p>}
       </div>
       <Link className="button button-outline finding-open-link" to={findingComparisonHref(analysisId, finding.finding_id)}><span>Compare evidence</span><ArrowRight size={15} /></Link>
     </article>
+  );
+}
+
+function EvidenceSummary({ title, citations, empty }) {
+  return (
+    <section className="finding-evidence-summary" aria-label={title}>
+      <h4>{title}</h4>
+      {citations.length ? <ul>{citations.map((citation, index) => <li key={`${citation.document_id}-${citation.page_number}-${citation.chunk_id || index}`}><span>Page {citation.page_number || "unavailable"}</span><blockquote>{citation.quoted_text || "No quotation was returned."}</blockquote></li>)}</ul> : <p>{empty}</p>}
+    </section>
   );
 }

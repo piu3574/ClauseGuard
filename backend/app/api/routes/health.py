@@ -9,6 +9,8 @@ GET /api/health/db   — attempts a real database round-trip and reports the
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -17,6 +19,7 @@ from app.core.config import get_settings
 from app.db.session import get_engine
 
 router = APIRouter(prefix="/health", tags=["health"])
+logger = logging.getLogger(__name__)
 
 
 @router.get("", status_code=status.HTTP_200_OK)
@@ -27,6 +30,7 @@ async def health() -> dict:
         "status": "ok",
         "app": settings.app_name,
         "version": settings.app_version,
+        "public_demo_read_only": settings.public_demo_read_only,
     }
 
 
@@ -67,18 +71,24 @@ async def health_db() -> JSONResponse:
             content={"status": "ok", "detail": "Database connection successful."},
         )
 
-    except RuntimeError as exc:
+    except RuntimeError:
         # get_engine() raises RuntimeError for missing config (redundant guard)
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={"status": "unconfigured", "detail": str(exc)},
+            content={
+                "status": "unconfigured",
+                "detail": "Database connection is not configured.",
+            },
         )
 
     except Exception as exc:
+        # Driver exception strings may contain host, username, or connection
+        # details. Keep the public health response and log free of raw errors.
+        logger.warning("Database health check failed error_type=%s", type(exc).__name__)
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
                 "status": "error",
-                "detail": f"Database connection failed: {type(exc).__name__}: {exc}",
+                "detail": "Database connection failed.",
             },
         )

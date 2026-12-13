@@ -9,7 +9,7 @@ function formatDate(value) {
 }
 
 export default function HistoryPage() {
-  const { analyses, analysesStatus, analysesError, refreshAnalyses } = useOutletContext();
+  const { analyses, analysesStatus, analysesError, refreshAnalyses, readOnly } = useOutletContext();
 
   return (
     <div className="page-stack">
@@ -29,7 +29,7 @@ export default function HistoryPage() {
           <div className="empty-symbol"><History size={22} /></div>
           <h2>No policy-wide analyses yet</h2>
           <p>Completed policy analyses will appear here. No sample history is shown.</p>
-          <Link className="button button-primary" to="/analysis/new">Analyze a policy <ArrowRight size={15} /></Link>
+          {!readOnly && <Link className="button button-primary" to="/analysis/new">Analyze a policy <ArrowRight size={15} /></Link>}
         </div>
       ) : (
         <div className="analysis-history-list">

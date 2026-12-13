@@ -11,6 +11,8 @@ Endpoints:
 
 from __future__ import annotations
 
+import logging
+from time import perf_counter
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -21,6 +23,7 @@ from app.schemas.chunks import ProcessDocumentResponse
 from app.services.chunk_embedder import DocumentProcessingError, process_document
 
 router = APIRouter(tags=["embeddings"])
+logger = logging.getLogger(__name__)
 
 
 @router.post(
@@ -40,9 +43,17 @@ async def process_document_endpoint(
     document_id: UUID,
     session: AsyncSession = Depends(get_session),
 ) -> ProcessDocumentResponse:
+    processing_started = perf_counter()
     try:
         count = await process_document(document_id, session)
+        commit_started = perf_counter()
         await session.commit()
+        logger.info(
+            "Document preparation transaction committed document_id=%s chunk_count=%s "
+            "commit_seconds=%.2f total_elapsed_seconds=%.2f",
+            document_id, count, perf_counter() - commit_started,
+            perf_counter() - processing_started,
+        )
     except ValueError as exc:
         # Document not found
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

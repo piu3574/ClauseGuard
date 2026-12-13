@@ -10,7 +10,7 @@ function formatDate(value) {
 }
 
 export default function DashboardPage() {
-  const { documents, documentsStatus, documentsError, refreshDocuments, analyses, analysesStatus, analysesError } = useOutletContext();
+  const { documents, documentsStatus, documentsError, refreshDocuments, analyses, analysesStatus, analysesError, readOnly } = useOutletContext();
   const policies = documents.filter((document) => document.doc_type === "policy");
   const contracts = documents.filter((document) => document.doc_type === "vendor_contract");
   const recentDocuments = [...documents]
@@ -30,13 +30,13 @@ export default function DashboardPage() {
         eyebrow="Compliance workspace"
         title="Evidence before opinion."
         description="Compare a policy requirement with contract language and keep every assessment tied to its source."
-        action={<Link className="button button-primary" to="/analysis/new"><Plus size={17} /> New analysis</Link>}
+        action={!readOnly && <Link className="button button-primary" to="/analysis/new"><Plus size={17} /> New analysis</Link>}
       />
       <section className="welcome-strip" aria-label="Workspace guidance">
         <div className="welcome-icon"><FileCheck2 size={21} aria-hidden="true" /></div>
         <div>
           <p className="welcome-title">A clear route from policy to proof</p>
-          <p className="welcome-copy">Add your source documents, prepare them for retrieval, then assess a specific obligation.</p>
+          <p className="welcome-copy">{readOnly ? "Browse the preloaded source documents and saved assessments." : "Add your source documents, prepare them for retrieval, then assess a specific obligation."}</p>
         </div>
         <Link className="text-link welcome-link" to="/documents">Manage documents <ArrowRight size={15} /></Link>
       </section>
@@ -79,8 +79,8 @@ export default function DashboardPage() {
           <div className="empty-panel">
             <div className="empty-symbol"><Files size={22} /></div>
             <h3>Your document library is empty</h3>
-            <p>Upload a policy and a vendor contract to begin a source-grounded review.</p>
-            <Link className="button button-secondary" to="/documents">Add documents <ArrowRight size={15} /></Link>
+            <p>{readOnly ? "Approved sample documents will appear here." : "Upload a policy and a vendor contract to begin a source-grounded review."}</p>
+            <Link className="button button-secondary" to="/documents">{readOnly ? "Browse documents" : "Add documents"} <ArrowRight size={15} /></Link>
           </div>
         ) : (
           <div className="document-table-wrap">

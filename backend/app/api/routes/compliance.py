@@ -71,6 +71,9 @@ async def evaluate(
                 page_number=c.page_number,
                 quoted_text=c.quoted_text,
                 document_type=c.document_type,
+                start_offset=c.start_offset,
+                end_offset=c.end_offset,
+                mapping_status=c.mapping_status,
             )
             for c in result.policy_citations
         ],
@@ -81,6 +84,9 @@ async def evaluate(
                 page_number=c.page_number,
                 quoted_text=c.quoted_text,
                 document_type=c.document_type,
+                start_offset=c.start_offset,
+                end_offset=c.end_offset,
+                mapping_status=c.mapping_status,
             )
             for c in result.contract_citations
         ],

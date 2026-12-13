@@ -199,6 +199,62 @@ async def test_upload_contract_success(client):
     assert response.json()["doc_type"] == "vendor_contract"
 
 
+@pytest.mark.asyncio
+async def test_upload_saves_original_pdf_with_server_generated_filename(client, tmp_path):
+    from types import SimpleNamespace
+
+    pdf = _make_pdf(GOOD_TEXT)
+    mock_doc = _make_mock_doc(name="../../outside.pdf", doc_type=DocumentType.policy)
+    mock_session = _session_that_succeeds(mock_doc)
+
+    async def _override():
+        yield mock_session
+
+    app.dependency_overrides[get_session] = _override
+    with patch(
+        "app.api.routes.documents.get_settings",
+        return_value=SimpleNamespace(max_upload_bytes=20 * 1024 * 1024, document_storage_dir=tmp_path),
+    ):
+        response = await client.post(
+            "/api/documents/policy",
+            files={"file": ("../../outside.pdf", pdf, "application/pdf")},
+        )
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 201
+    stored_document = mock_session.add.call_args_list[0].args[0]
+    assert stored_document.storage_path.endswith(".pdf")
+    assert "/" not in stored_document.storage_path
+    assert "\\" not in stored_document.storage_path
+    saved_pdf = tmp_path / stored_document.storage_path
+    assert saved_pdf.read_bytes() == pdf
+
+
+@pytest.mark.asyncio
+async def test_upload_commit_failure_removes_saved_pdf(client, tmp_path):
+    from types import SimpleNamespace
+
+    pdf = _make_pdf(GOOD_TEXT)
+    mock_session = _session_with_commit_error()
+
+    async def _override():
+        yield mock_session
+
+    app.dependency_overrides[get_session] = _override
+    with patch(
+        "app.api.routes.documents.get_settings",
+        return_value=SimpleNamespace(max_upload_bytes=20 * 1024 * 1024, document_storage_dir=tmp_path),
+    ):
+        response = await client.post(
+            "/api/documents/policy",
+            files={"file": ("policy.pdf", pdf, "application/pdf")},
+        )
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 500
+    assert list(tmp_path.iterdir()) == []
+
+
 # ---------------------------------------------------------------------------
 # Upload — validation failures
 # ---------------------------------------------------------------------------
@@ -403,6 +459,8 @@ async def test_get_document_returns_pages(client):
     mock_page.document_id = mock_doc.id
     mock_page.page_number = 1
     mock_page.raw_text = "Page one text"
+    mock_page.word_map = None
+    mock_page.page_geometry = None
     mock_doc.pages = [mock_page]
 
     async def _override():
@@ -417,3 +475,163 @@ async def test_get_document_returns_pages(client):
     assert "pages" in body
     assert len(body["pages"]) == 1
     assert body["pages"][0]["page_number"] == 1
+
+
+@pytest.mark.asyncio
+async def test_get_original_pdf_returns_stored_file_inline(client, tmp_path):
+    from types import SimpleNamespace
+
+    pdf = _make_pdf(GOOD_TEXT)
+    mock_doc = _make_mock_doc()
+    mock_doc.storage_path = f"{uuid.uuid4().hex}.pdf"
+    (tmp_path / mock_doc.storage_path).write_bytes(pdf)
+    mock_session = _session_returning_doc(mock_doc)
+
+    async def _override():
+        yield mock_session
+
+    app.dependency_overrides[get_session] = _override
+    with patch(
+        "app.api.routes.documents.get_settings",
+        return_value=SimpleNamespace(
+            local_pdf_download_enabled=True,
+            document_storage_dir=tmp_path,
+        ),
+    ):
+        response = await client.get(f"/api/documents/{mock_doc.id}/pdf")
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    assert "inline" in response.headers["content-disposition"]
+    assert response.content == pdf
+
+
+@pytest.mark.asyncio
+async def test_get_original_pdf_missing_document_returns_404(client, tmp_path):
+    from types import SimpleNamespace
+
+    mock_session = _session_returning_doc(None)
+
+    async def _override():
+        yield mock_session
+
+    app.dependency_overrides[get_session] = _override
+    with patch(
+        "app.api.routes.documents.get_settings",
+        return_value=SimpleNamespace(
+            local_pdf_download_enabled=True,
+            document_storage_dir=tmp_path,
+        ),
+    ):
+        response = await client.get(f"/api/documents/{uuid.uuid4()}/pdf")
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Document not found."
+
+
+@pytest.mark.asyncio
+async def test_get_original_pdf_missing_file_returns_404(client, tmp_path):
+    from types import SimpleNamespace
+
+    mock_doc = _make_mock_doc()
+    mock_doc.storage_path = f"{uuid.uuid4().hex}.pdf"
+
+    async def _override():
+        yield _session_returning_doc(mock_doc)
+
+    app.dependency_overrides[get_session] = _override
+    with patch(
+        "app.api.routes.documents.get_settings",
+        return_value=SimpleNamespace(
+            local_pdf_download_enabled=True,
+            document_storage_dir=tmp_path,
+        ),
+    ):
+        response = await client.get(f"/api/documents/{mock_doc.id}/pdf")
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Original PDF not found."
+
+
+@pytest.mark.asyncio
+async def test_get_original_pdf_rejects_traversal_storage_key(client, tmp_path):
+    from types import SimpleNamespace
+
+    outside_pdf = tmp_path.parent / "outside.pdf"
+    outside_pdf.write_bytes(_make_pdf(GOOD_TEXT))
+    mock_doc = _make_mock_doc()
+    mock_doc.storage_path = "../outside.pdf"
+
+    async def _override():
+        yield _session_returning_doc(mock_doc)
+
+    app.dependency_overrides[get_session] = _override
+    with patch(
+        "app.api.routes.documents.get_settings",
+        return_value=SimpleNamespace(
+            local_pdf_download_enabled=True,
+            document_storage_dir=tmp_path,
+        ),
+    ):
+        response = await client.get(f"/api/documents/{mock_doc.id}/pdf")
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Original PDF not found."
+
+
+@pytest.mark.asyncio
+async def test_get_original_pdf_is_disabled_by_default(client, tmp_path):
+    from types import SimpleNamespace
+
+    mock_session = _session_returning_doc(_make_mock_doc())
+
+    async def _override():
+        yield mock_session
+
+    app.dependency_overrides[get_session] = _override
+    with patch(
+        "app.api.routes.documents.get_settings",
+        return_value=SimpleNamespace(
+            local_pdf_download_enabled=False,
+            document_storage_dir=tmp_path,
+        ),
+    ):
+        response = await client.get(f"/api/documents/{uuid.uuid4()}/pdf")
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+    mock_session.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_original_pdf_rejects_non_loopback_client(tmp_path):
+    from types import SimpleNamespace
+
+    from httpx import ASGITransport, AsyncClient
+
+    mock_session = _session_returning_doc(_make_mock_doc())
+
+    async def _override():
+        yield mock_session
+
+    app.dependency_overrides[get_session] = _override
+    with patch(
+        "app.api.routes.documents.get_settings",
+        return_value=SimpleNamespace(
+            local_pdf_download_enabled=True,
+            document_storage_dir=tmp_path,
+        ),
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("192.0.2.10", 12345)),
+            base_url="http://testserver",
+        ) as remote_client:
+            response = await remote_client.get(f"/api/documents/{uuid.uuid4()}/pdf")
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+    mock_session.execute.assert_not_awaited()

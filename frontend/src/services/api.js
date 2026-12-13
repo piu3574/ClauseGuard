@@ -1,4 +1,4 @@
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/+$/, "");
+import { API_BASE_URL } from "./apiUrls.js";
 
 export class ApiError extends Error {
   constructor(message, status = 0) {
@@ -75,7 +75,7 @@ export const api = {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-  }, 270000),
+  }, 250000),
   queuePolicyAnalysis: (body) => request("/policy-analyses/jobs", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

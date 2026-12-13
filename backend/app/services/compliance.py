@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.db.models import AnalysisRun, AnalysisStatus, EvidenceLink, Finding, FindingSeverity
+from app.services.evidence_provenance import validate_evidence_mappings
 from app.services.llm_provider import LLMError, LLMProvider, get_llm_provider
 from app.services.retrieval import RetrievalResult, hybrid_search
 
@@ -58,6 +59,9 @@ class Citation:
     page_number: int
     quoted_text: str
     document_type: str   # "policy" | "vendor_contract"
+    start_offset: int | None = None
+    end_offset: int | None = None
+    mapping_status: str = "UNAVAILABLE"
 
 
 @dataclass
@@ -162,6 +166,8 @@ def _deterministic_check(
             page_number=c.page_number,
             quoted_text=c.chunk_text[:500],
             document_type=c.document_type,
+            start_offset=c.start_offset,
+            end_offset=(c.start_offset + min(500, len(c.chunk_text)) if c.start_offset is not None else None),
         )
         for c in contract_chunks[:3]
         if _extract_hours(c.chunk_text)
@@ -219,6 +225,10 @@ Rules:
 - cited_chunk_ids must only reference chunk IDs from the provided excerpts.
 - Never fabricate facts or invent chunk IDs.
 - confidence reflects how clearly the evidence supports your verdict.
+- Write the summary and explanation in simple, natural professional English for a business reviewer.
+- Prefer short sentences and everyday words; avoid legal jargon, formal phrasing, and repetition.
+- State what the contract says and what is missing, while preserving parties, triggers, deadlines, conditions, and exceptions.
+- Use only supplied excerpts. Do not add or infer contract terms.
 """
 
 
@@ -356,6 +366,9 @@ async def _llm_evaluate(
             page_number=chunk_map[cid].page_number,
             quoted_text=chunk_map[cid].chunk_text[:500],
             document_type=chunk_map[cid].document_type,
+            start_offset=chunk_map[cid].start_offset,
+            end_offset=(chunk_map[cid].start_offset + min(500, len(chunk_map[cid].chunk_text))
+                        if chunk_map[cid].start_offset is not None else None),
         )
         for cid in cited_ids
     ]
@@ -419,24 +432,50 @@ async def _persist_finding(
     session.add(finding)
     await session.flush()  # write to DB (no-op in tests)
 
+    evidence_records: list[dict] = []
     # Policy evidence links
     for ev in policy_evidence[:5]:
-        session.add(EvidenceLink(
-            finding_id=finding.id,
-            document_id=ev.document_id,
-            page_number=ev.page_number,
-            passage_text=ev.chunk_text[:1000],
-            similarity_score=1.0 - (ev.cosine_distance or 1.0),
-        ))
+        passage = ev.chunk_text[:1000]
+        evidence_records.append({
+            "finding_id": finding.id,
+            "document_id": ev.document_id,
+            "chunk_id": ev.chunk_id,
+            "page_number": ev.page_number,
+            "passage_text": passage,
+            "start_offset": ev.start_offset,
+            "end_offset": (ev.start_offset + len(passage) if ev.start_offset is not None else None),
+            "similarity_score": 1.0 - (ev.cosine_distance or 1.0),
+        })
 
     # Contract evidence links (only validated citations)
     for cit in result.contract_citations:
-        session.add(EvidenceLink(
-            finding_id=finding.id,
-            document_id=cit.document_id,
-            page_number=cit.page_number,
-            passage_text=cit.quoted_text[:1000],
-        ))
+        evidence_records.append({
+            "finding_id": finding.id,
+            "document_id": cit.document_id,
+            "chunk_id": cit.chunk_id,
+            "page_number": cit.page_number,
+            "passage_text": cit.quoted_text[:1000],
+            "start_offset": cit.start_offset,
+            "end_offset": cit.end_offset,
+        })
+
+    validated = await validate_evidence_mappings(session, evidence_records)
+    session.add_all([EvidenceLink(**item) for item in validated])
+    for citation in result.policy_citations + result.contract_citations:
+        mapped = next((item for item in validated if (
+            item["document_id"] == citation.document_id
+            and item.get("chunk_id") == citation.chunk_id
+            and item["page_number"] == citation.page_number
+            and item["passage_text"].startswith(citation.quoted_text)
+        )), None)
+        if mapped:
+            citation.start_offset = mapped["start_offset"]
+            citation.end_offset = (
+                citation.start_offset + len(citation.quoted_text)
+                if mapped["mapping_status"] == "VALIDATED" and citation.start_offset is not None
+                else None
+            )
+            citation.mapping_status = mapped["mapping_status"]
 
     await session.flush()
     return finding
@@ -486,7 +525,7 @@ async def evaluate_compliance(
         contract_document_id=contract_document_id,
         policy_document_id=policy_document_id,
         status=AnalysisStatus.running,
-        llm_model=settings.llm_model,
+        llm_model=getattr(provider, "model_name", settings.llm_model),
         started_at=datetime.now(timezone.utc),
     )
     session.add(run)
@@ -541,6 +580,8 @@ async def evaluate_compliance(
                 page_number=e.page_number,
                 quoted_text=e.chunk_text[:500],
                 document_type=e.document_type,
+                start_offset=e.start_offset,
+                end_offset=(e.start_offset + min(500, len(e.chunk_text)) if e.start_offset is not None else None),
             )
             for e in policy_evidence[:5]  # cap at 5, same as _persist_finding
         ]

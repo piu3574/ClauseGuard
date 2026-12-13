@@ -1,6 +1,9 @@
 # Secrets — never commit these
 .env
 
+# Uploaded source PDFs (sensitive documents)
+/storage/
+
 # Python
 __pycache__/
 *.pyc

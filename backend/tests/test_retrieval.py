@@ -141,6 +141,38 @@ def test_rrf_both_lists_scores_higher():
     assert by_id[A].rrf_score > by_id[B].rrf_score
 
 
+def test_rrf_preserves_page_local_chunk_offsets():
+    sem = [_hit(A)]
+    fts = [_hit(A)]
+    sem[0].start_offset, sem[0].end_offset = 125, 136
+    fts[0].start_offset, fts[0].end_offset = 125, 136
+    result = _rrf_merge(sem, fts, top_k=1)[0]
+    assert (result.start_offset, result.end_offset) == (125, 136)
+
+
+@pytest.mark.parametrize("search_kind", ["semantic", "fts"])
+def test_retrieval_paths_read_chunk_source_offsets(search_kind):
+    from app.services.retrieval import _fts_search, _semantic_search
+
+    chunk_id, document_id = uuid.uuid4(), uuid.uuid4()
+    row = {
+        "chunk_id": chunk_id, "document_id": document_id,
+        "document_name": "contract.pdf", "document_type": "vendor_contract",
+        "page_number": 4, "chunk_index": 2, "chunk_text": "exact passage",
+        "start_offset": 50, "end_offset": 63,
+        "cosine_distance": 0.2, "ts_rank_score": 0.7,
+    }
+    result = MagicMock()
+    result.mappings.return_value.all.return_value = [row]
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=result)
+    if search_kind == "semantic":
+        hits = _run_immediate(_semantic_search(session, 5, None, np.zeros(384)))
+    else:
+        hits = _run_immediate(_fts_search("passage", session, 5, None))
+    assert (hits[0].start_offset, hits[0].end_offset) == (50, 63)
+
+
 def test_rrf_descending_order():
     """Results must be ordered by descending RRF score."""
     sem = [_hit(A), _hit(B), _hit(C)]

@@ -42,6 +42,8 @@ class EvidenceItem(BaseModel):
     semantic_rank: int | None = None
     fts_rank: int | None = None
     cosine_distance: float | None = None
+    start_offset: int | None = None
+    end_offset: int | None = None
 
 
 class SearchResponse(BaseModel):

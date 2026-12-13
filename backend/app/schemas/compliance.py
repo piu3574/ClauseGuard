@@ -34,6 +34,9 @@ class CitationOut(BaseModel):
     page_number: int
     quoted_text: str
     document_type: str
+    start_offset: int | None = None
+    end_offset: int | None = None
+    mapping_status: Literal["VALIDATED", "UNAVAILABLE", "INVALID"] = "UNAVAILABLE"
 
 
 class EvaluateResponse(BaseModel):
@@ -65,6 +68,9 @@ class AnalysisCitationOut(BaseModel):
     quoted_text: str
     document_type: str
     document_name: str | None = None
+    start_offset: int | None = None
+    end_offset: int | None = None
+    mapping_status: Literal["VALIDATED", "UNAVAILABLE", "INVALID"] = "UNAVAILABLE"
 
 
 class RequirementFindingOut(BaseModel):

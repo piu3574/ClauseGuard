@@ -20,9 +20,12 @@ import logging
 import re
 import socket
 import ssl
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import count
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
-from time import perf_counter
+from time import monotonic, perf_counter
 from functools import lru_cache
 
 import httpx
@@ -30,6 +33,60 @@ import httpx
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+_provider_deadline: ContextVar[float | None] = ContextVar("provider_deadline", default=None)
+_provider_analysis_id: ContextVar[str | None] = ContextVar("provider_analysis_id", default=None)
+_provider_batch_index: ContextVar[int | None] = ContextVar("provider_batch_index", default=None)
+
+
+@contextmanager
+def provider_analysis_context(analysis_id: object, deadline_seconds: float):
+    """Share one monotonic provider deadline and safe correlation ID across tasks."""
+    deadline_token = _provider_deadline.set(monotonic() + max(0.1, deadline_seconds))
+    analysis_token = _provider_analysis_id.set(str(analysis_id))
+    try:
+        yield
+    finally:
+        _provider_analysis_id.reset(analysis_token)
+        _provider_deadline.reset(deadline_token)
+
+
+@contextmanager
+def provider_batch_context(batch_index: int | None):
+    token = _provider_batch_index.set(batch_index)
+    try:
+        yield
+    finally:
+        _provider_batch_index.reset(token)
+
+
+async def provider_call_with_deadline(provider: object, awaitable):
+    """Apply the shared stage deadline to providers without internal retry budgets."""
+    deadline = _provider_deadline.get()
+    if deadline is None or getattr(provider, "enforces_provider_deadline", False):
+        return await awaitable
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        if hasattr(awaitable, "close"):
+            awaitable.close()
+        raise LLMError(
+            "The shared provider-stage deadline was exhausted.",
+            category="provider_stage_deadline_exceeded",
+        )
+    try:
+        return await asyncio.wait_for(awaitable, timeout=remaining)
+    except asyncio.TimeoutError as exc:
+        if deadline - monotonic() > 0.05:
+            raise LLMError(
+                "The provider request timed out before the shared stage deadline.",
+                category="network_timeout",
+                cause_type=type(exc).__name__,
+            ) from exc
+        raise LLMError(
+            "The shared provider-stage deadline was exhausted.",
+            category="provider_stage_deadline_exceeded",
+            cause_type=type(exc).__name__,
+        ) from exc
 
 _RATE_LIMIT_HEADERS = {
     "retry-after": "retry_after",
@@ -334,6 +391,7 @@ class OpenAICompatibleProvider(LLMProvider):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
+        self.model_name = model
         self._temperature = temperature
         self._max_tokens = max_tokens
 
@@ -558,6 +616,377 @@ class OpenAICompatibleProvider(LLMProvider):
         )
 
 
+class GeminiProvider(LLMProvider):
+    """Google Gemini provider backed by the official Google Gen AI Python SDK."""
+
+    supports_concurrent_requests = True
+    enforces_provider_deadline = True
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        temperature: float = 0.0,
+        timeout: float = 60.0,
+        *,
+        client: object | None = None,
+    ) -> None:
+        if not api_key:
+            raise LLMError(
+                "GEMINI_API_KEY is not configured. Set it in backend/.env to enable Gemini.",
+                category="missing_api_key_configuration",
+            )
+        self._api_key = api_key
+        self._model = model
+        self._temperature = temperature
+        self._timeout = timeout
+        self._client = client
+        self.model_name = model
+        self._request_ids = count(1)
+        self.request_metrics: list[dict[str, object]] = []
+
+    def _get_client(self):
+        if self._client is not None:
+            return self._client
+        try:
+            from google import genai
+        except ImportError as exc:
+            raise LLMError(
+                "The Google Gen AI SDK is not installed. Install backend requirements.",
+                category="missing_provider_sdk",
+                cause_type=type(exc).__name__,
+            ) from exc
+
+        self._client = genai.Client(
+            api_key=self._api_key,
+            http_options={
+                "timeout": max(1, int(self._timeout * 1000)),
+                "retry_options": {
+                    # Retries are explicit below so attempt count and wait time
+                    # remain visible in application telemetry.
+                    "attempts": 1,
+                },
+            },
+        )
+        return self._client
+
+    async def chat(
+        self,
+        system_prompt: str,
+        user_message: str,
+        *,
+        max_tokens: int | None = None,
+    ) -> str:
+        return await self._generate(
+            system_prompt, user_message, max_tokens=max_tokens, json_schema=None
+        )
+
+    async def chat_json(
+        self,
+        system_prompt: str,
+        user_message: str,
+        *,
+        max_tokens: int | None = None,
+        json_schema: dict | None = None,
+    ) -> str:
+        """Request schema-constrained JSON; callers still validate content and citations."""
+        return await self._generate(
+            system_prompt, user_message, max_tokens=max_tokens, json_schema=json_schema
+        )
+
+    async def aclose(self) -> None:
+        """Release the SDK's async HTTP resources when the FastAPI app shuts down."""
+        if self._client is None:
+            return
+        async_client = getattr(self._client, "aio", None)
+        close = getattr(async_client, "aclose", None)
+        if callable(close):
+            await close()
+        self._client = None
+
+    async def _generate(
+        self,
+        system_prompt: str,
+        user_message: str,
+        *,
+        max_tokens: int | None,
+        json_schema: dict | None,
+    ) -> str:
+        config: dict[str, object] = {
+            "system_instruction": system_prompt,
+            "temperature": self._temperature,
+            "max_output_tokens": max_tokens,
+        }
+        if json_schema is not None:
+            config["response_mime_type"] = "application/json"
+            config["response_json_schema"] = json_schema
+
+        request_id = next(self._request_ids)
+        stage_deadline = _provider_deadline.get()
+        if stage_deadline is None:
+            stage_deadline = monotonic() + get_settings().llm_provider_stage_deadline_seconds
+        analysis_id = _provider_analysis_id.get()
+        batch_index = _provider_batch_index.get()
+        for attempt in range(1, 3):
+            remaining = stage_deadline - monotonic()
+            if remaining <= 0:
+                logger.info(
+                    "Gemini request finished analysis_id=%s batch_index=%s request_id=%s "
+                    "attempt=%s category=provider_stage_deadline_exceeded outcome=failed",
+                    analysis_id, batch_index, request_id, attempt - 1,
+                )
+                raise LLMError(
+                    "Gemini provider-stage deadline was exhausted.",
+                    category="provider_stage_deadline_exceeded",
+                )
+            started = perf_counter()
+            try:
+                response = await asyncio.wait_for(
+                    self._get_client().aio.models.generate_content(
+                        model=self._model,
+                        contents=user_message,
+                        config=config,
+                    ),
+                    timeout=min(self._timeout, remaining),
+                )
+            except asyncio.CancelledError:
+                logger.info(
+                    "Gemini API attempt finished analysis_id=%s batch_index=%s request_id=%s "
+                    "attempt=%s outcome=cancelled elapsed_seconds=%.3f",
+                    analysis_id, batch_index, request_id, attempt, perf_counter() - started,
+                )
+                raise
+            except LLMError as exc:
+                elapsed = perf_counter() - started
+                safe_category = getattr(exc, "category", "provider_error")
+                if not isinstance(safe_category, str) or not re.fullmatch(
+                    r"[A-Za-z0-9_.-]{1,64}", safe_category
+                ):
+                    safe_category = "provider_error"
+                self.request_metrics.append({
+                    "request_id": request_id,
+                    "analysis_id": analysis_id,
+                    "batch_index": batch_index,
+                    "attempt": attempt,
+                    "outcome": "error",
+                    "category": safe_category,
+                    "elapsed_seconds": round(elapsed, 4),
+                })
+                logger.info(
+                    "Gemini API attempt finished analysis_id=%s batch_index=%s request_id=%s "
+                    "attempt=%s max_attempts=2 outcome=error category=%s elapsed_seconds=%.3f",
+                    analysis_id, batch_index, request_id, attempt, safe_category, elapsed,
+                )
+                logger.info(
+                    "Gemini request finished analysis_id=%s batch_index=%s request_id=%s "
+                    "attempt=%s outcome=failed category=%s",
+                    analysis_id, batch_index, request_id, attempt, safe_category,
+                )
+                raise
+            except Exception as exc:
+                elapsed = perf_counter() - started
+                status, category, code = _gemini_error_details(exc)
+                logger.info(
+                    "Gemini API attempt finished analysis_id=%s batch_index=%s request_id=%s attempt=%s max_attempts=2 "
+                    "outcome=error http_status=%s category=%s elapsed_seconds=%.3f error_type=%s",
+                    analysis_id, batch_index, request_id, attempt, status, category, elapsed, type(exc).__name__,
+                )
+                attempt_metric: dict[str, object] = {
+                    "request_id": request_id,
+                    "analysis_id": analysis_id,
+                    "batch_index": batch_index,
+                    "attempt": attempt,
+                    "outcome": "error",
+                    "http_status": status,
+                    "category": category,
+                    "elapsed_seconds": round(elapsed, 4),
+                }
+                retryable = category in {
+                    "rate_limit_or_quota", "provider_unavailable", "network_timeout"
+                }
+                if retryable and attempt < 2:
+                    delay = _gemini_retry_delay(exc, attempt)
+                    remaining = stage_deadline - monotonic()
+                    if remaining <= delay + self._timeout:
+                        attempt_metric["final_outcome"] = "retry_suppressed_deadline"
+                        self.request_metrics.append(attempt_metric)
+                        logger.info(
+                            "Gemini request finished analysis_id=%s batch_index=%s request_id=%s "
+                            "attempt=%s category=provider_stage_deadline_exceeded outcome=failed "
+                            "retry_delay_seconds=%.3f remaining_seconds=%.3f",
+                            analysis_id, batch_index, request_id, attempt, delay, max(0.0, remaining),
+                        )
+                        raise LLMError(
+                            "Gemini retry was suppressed because the provider-stage deadline cannot accommodate another attempt.",
+                            category="provider_stage_deadline_exceeded",
+                            http_status=status,
+                            cause_type=type(exc).__name__,
+                        ) from exc
+                    attempt_metric["retry_wait_seconds"] = delay
+                    self.request_metrics.append(attempt_metric)
+                    logger.warning(
+                        "Gemini retry scheduled analysis_id=%s batch_index=%s request_id=%s attempt=%s category=%s wait_seconds=%.3f",
+                        analysis_id, batch_index, request_id, attempt, category, delay,
+                    )
+                    try:
+                        await asyncio.sleep(delay)
+                    except asyncio.CancelledError:
+                        logger.info(
+                            "Gemini request finished analysis_id=%s batch_index=%s request_id=%s "
+                            "attempt=%s category=%s outcome=cancelled retry_delay_seconds=%.3f",
+                            analysis_id, batch_index, request_id, attempt, category, delay,
+                        )
+                        raise
+                    continue
+                self.request_metrics.append(attempt_metric)
+                logger.info(
+                    "Gemini request finished analysis_id=%s batch_index=%s request_id=%s "
+                    "attempt=%s category=%s outcome=failed",
+                    analysis_id, batch_index, request_id, attempt, category,
+                )
+                raise LLMError(
+                    f"Gemini request failed ({category}).",
+                    category=category,
+                    http_status=status,
+                    cause_type=type(exc).__name__,
+                    provider_error_code=code,
+                ) from exc
+            else:
+                elapsed = perf_counter() - started
+                self.request_metrics.append({
+                    "request_id": request_id,
+                    "attempt": attempt,
+                    "outcome": "success",
+                    "analysis_id": analysis_id,
+                    "batch_index": batch_index,
+                    "elapsed_seconds": round(elapsed, 4),
+                    "input_chars": len(system_prompt) + len(user_message),
+                })
+                logger.info(
+                    "Gemini API attempt finished analysis_id=%s batch_index=%s request_id=%s attempt=%s max_attempts=2 "
+                    "outcome=success elapsed_seconds=%.3f",
+                    analysis_id, batch_index, request_id, attempt, elapsed,
+                )
+                logger.info(
+                    "Gemini request finished analysis_id=%s batch_index=%s request_id=%s "
+                    "attempt=%s outcome=success",
+                    analysis_id, batch_index, request_id, attempt,
+                )
+                break
+
+        try:
+            content = response.text
+        except (AttributeError, ValueError) as exc:
+            content = None
+            content_error = exc
+        else:
+            content_error = None
+        if not isinstance(content, str) or not content.strip():
+            logger.warning(
+                "Gemini returned no text request_id=%s elapsed_seconds=%.2f response_type=%s",
+                request_id,
+                perf_counter() - started,
+                type(response).__name__,
+            )
+            raise LLMError(
+                "Gemini returned no usable text response.",
+                category="empty_assistant_content",
+                cause_type=type(content_error).__name__ if content_error else None,
+            )
+
+        candidates = getattr(response, "candidates", None)
+        candidate_reason = None
+        if isinstance(candidates, (list, tuple)) and candidates:
+            candidate_reason = getattr(candidates[0], "finish_reason", None)
+        reason_name = str(candidate_reason).upper() if candidate_reason is not None else ""
+        if reason_name.endswith("MAX_TOKENS"):
+            logger.warning(
+                "Gemini generation truncated request_id=%s model=%s elapsed_seconds=%.2f",
+                request_id, self._model, perf_counter() - started,
+            )
+            raise LLMError(
+                "Gemini exhausted the output token limit.",
+                category="output_truncated",
+                finish_reason="MAX_TOKENS",
+            )
+
+        usage = getattr(response, "usage_metadata", None)
+        prompt_tokens = getattr(usage, "prompt_token_count", None)
+        output_tokens = getattr(usage, "candidates_token_count", None)
+        logger.info(
+            "Gemini generation completed request_id=%s model=%s prompt_tokens=%s output_tokens=%s",
+            request_id,
+            self._model,
+            prompt_tokens if type(prompt_tokens) is int else None,
+            output_tokens if type(output_tokens) is int else None,
+        )
+        self.request_metrics[-1]["prompt_tokens"] = prompt_tokens if type(prompt_tokens) is int else None
+        self.request_metrics[-1]["output_tokens"] = output_tokens if type(output_tokens) is int else None
+        return content
+
+
+def _gemini_error_details(exc: Exception) -> tuple[int | None, str, str | None]:
+    status = getattr(exc, "code", None)
+    if type(status) is not int:
+        status = getattr(exc, "status_code", None)
+    if type(status) is not int:
+        status = None
+    code = getattr(exc, "status", None)
+    status_name = code.upper() if isinstance(code, str) else ""
+    if status == 429 or status_name in {"RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}:
+        category = "rate_limit_or_quota"
+    elif status in {401, 403} or status_name in {"UNAUTHENTICATED", "PERMISSION_DENIED"}:
+        category = "authentication_or_permission"
+    elif status in {408, 504} or isinstance(
+        exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)
+    ):
+        category = "network_timeout"
+    elif status == 404:
+        category = "invalid_model"
+    elif status == 400:
+        category = "invalid_request_or_model"
+    elif status is not None and status >= 500:
+        category = "provider_unavailable"
+    else:
+        category = "provider_error"
+    safe_code = (
+        code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code)
+        else None
+    )
+    return status, category, safe_code
+
+
+def _gemini_retry_delay(exc: Exception, attempt: int) -> float:
+    """Honor provider Retry-After metadata; otherwise use bounded exponential backoff."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers:
+        normalized = {str(key).lower(): value for key, value in headers.items()}
+        retry_after = normalized.get("retry-after")
+        retry_after_ms = normalized.get("retry-after-ms")
+        if retry_after_ms is not None:
+            try:
+                delay = float(retry_after_ms) / 1000
+                if delay >= 0:
+                    return delay
+            except (TypeError, ValueError):
+                pass
+        if retry_after is not None:
+            try:
+                delay = float(retry_after)
+            except (TypeError, ValueError):
+                try:
+                    retry_at = parsedate_to_datetime(str(retry_after))
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    delay = -1
+            if delay >= 0:
+                return delay
+    return min(2.0, 0.5 * (2 ** (attempt - 1)))
+
+
 # ---------------------------------------------------------------------------
 # Ollama provider (local inference — no API key required)
 # ---------------------------------------------------------------------------
@@ -582,6 +1011,7 @@ class OllamaProvider(LLMProvider):
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._model = model
+        self.model_name = model
         self._temperature = temperature
         self._timeout = timeout
 
@@ -733,6 +1163,24 @@ class OllamaProvider(LLMProvider):
                 category="invalid_response_object",
             )
 
+        ollama_stats = {
+            name: value for name, value in data.items()
+            if name in {
+                "total_duration", "load_duration", "prompt_eval_duration",
+                "eval_duration", "prompt_eval_count", "eval_count",
+            }
+            and type(value) is int and value >= 0
+        }
+        logger.info(
+            "Ollama generation metrics prompt_tokens=%s output_tokens=%s total_seconds=%.3f "
+            "load_seconds=%.3f prompt_eval_seconds=%.3f generation_seconds=%.3f",
+            ollama_stats.get("prompt_eval_count"), ollama_stats.get("eval_count"),
+            ollama_stats.get("total_duration", 0) / 1_000_000_000,
+            ollama_stats.get("load_duration", 0) / 1_000_000_000,
+            ollama_stats.get("prompt_eval_duration", 0) / 1_000_000_000,
+            ollama_stats.get("eval_duration", 0) / 1_000_000_000,
+        )
+
         # Ollama surfaces errors as {"error": "..."} with a non-200 status,
         # but some versions send 200 with an error key on model-load failures.
         if "error" in data:
@@ -799,8 +1247,9 @@ class OllamaProvider(LLMProvider):
 def get_llm_provider() -> LLMProvider:
     """Return the shared LLM provider (created on first call).
 
-    Selects the provider based on LLM_PROVIDER_TYPE in settings:
+    Selects the provider based on LLM_PROVIDER (or LLM_PROVIDER_TYPE) in settings:
       "ollama"             — local Ollama instance (no API key required)
+      "gemini"             — Google Gemini Developer API via google-genai
       "openai_compatible"  — any OpenAI-compatible cloud or proxy endpoint
     """
     s = get_settings()
@@ -820,6 +1269,19 @@ def get_llm_provider() -> LLMProvider:
             timeout=s.ollama_timeout,
         )
 
+    if provider_type == "gemini":
+        logger.info(
+            "LLM provider initialized implementation=GeminiProvider model=%s api_key_configured=%s",
+            s.gemini_model,
+            bool(s.gemini_api_key),
+        )
+        return GeminiProvider(
+            api_key=s.gemini_api_key,
+            model=s.gemini_model,
+            temperature=s.llm_temperature,
+            timeout=s.gemini_timeout_seconds,
+        )
+
     logger.info(
         "LLM provider initialized implementation=OpenAICompatibleProvider "
         "model_configured=%s api_key_configured=%s",
@@ -833,3 +1295,13 @@ def get_llm_provider() -> LLMProvider:
         temperature=s.llm_temperature,
         max_tokens=s.llm_max_tokens,
     )
+
+
+async def close_llm_provider() -> None:
+    """Close cached provider resources without constructing a provider at shutdown."""
+    if get_llm_provider.cache_info().currsize == 0:
+        return
+    provider = get_llm_provider()
+    close = getattr(provider, "aclose", None)
+    if callable(close):
+        await close()

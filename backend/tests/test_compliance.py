@@ -65,6 +65,44 @@ def _make_result(
     )
 
 
+def _configure_evidence_validation(session, hits):
+    """Mock the canonical page/chunk reads performed before evidence persistence."""
+    from app.db.models import DocumentPage, PolicyChunk
+
+    pages_by_source = {}
+    chunks = []
+    for hit in hits:
+        key = (hit.document_id, hit.page_number)
+        if key not in pages_by_source:
+            page = MagicMock(spec=DocumentPage)
+            page.id = uuid.uuid4()
+            page.document_id = hit.document_id
+            page.page_number = hit.page_number
+            page.raw_text = hit.chunk_text
+            pages_by_source[key] = page
+
+        chunk = MagicMock(spec=PolicyChunk)
+        chunk.id = hit.chunk_id
+        chunk.document_id = hit.document_id
+        chunk.page_number = hit.page_number
+        chunk.chunk_text = hit.chunk_text
+        chunk.start_offset = 0
+        chunk.end_offset = len(hit.chunk_text)
+        chunks.append(chunk)
+
+    def query_result(rows):
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = rows
+        return result
+
+    session.execute = AsyncMock(side_effect=[
+        query_result(list(pages_by_source.values())),
+        query_result(chunks),
+    ])
+    # AsyncSession.add_all is synchronous; using AsyncMock creates unawaited coroutines.
+    session.add_all = MagicMock()
+
+
 # ===========================================================================
 # Part 1 — _extract_hours
 # ===========================================================================
@@ -783,6 +821,7 @@ async def test_evaluate_compliance_deterministic_non_compliant():
     session.add = MagicMock()
     session.flush = AsyncMock()
     session.commit = AsyncMock()
+    _configure_evidence_validation(session, [policy_hit, contract_hit])
 
     # Patch hybrid_search to return our canned evidence
     with patch(
@@ -813,6 +852,7 @@ async def test_evaluate_compliance_missing_evidence_needs_review():
 
     session = AsyncMock()
     session.add = MagicMock()
+    session.add_all = MagicMock()
     session.flush = AsyncMock()
 
     with patch("app.services.compliance.hybrid_search", side_effect=[[], []]):
@@ -850,6 +890,7 @@ async def test_evaluate_compliance_llm_path_used_when_no_hours_in_policy(caplog)
     session = AsyncMock()
     session.add = MagicMock()
     session.flush = AsyncMock()
+    _configure_evidence_validation(session, [contract_hit])
 
     with patch(
         "app.services.compliance.hybrid_search",
@@ -881,7 +922,7 @@ async def client():
         yield c
 
 
-def _make_route_session(run_id, finding_id):
+def _make_route_session(run_id, finding_id, evidence_hits=()):
     """Mock session for the route tests."""
     from app.db.models import AnalysisRun, AnalysisStatus
 
@@ -896,6 +937,7 @@ def _make_route_session(run_id, finding_id):
     mock_session = AsyncMock()
     mock_session.add = MagicMock()
     mock_session.commit = AsyncMock()
+    _configure_evidence_validation(mock_session, evidence_hits)
 
     flush_calls = []
     async def _flush():
@@ -918,7 +960,7 @@ async def test_route_evaluate_non_compliant(client):
         text=CONTRACT_72H_TEXT,
     )
 
-    session, mock_run, mock_finding = _make_route_session(run_id, finding_id)
+    session, mock_run, mock_finding = _make_route_session(run_id, finding_id, [contract_hit])
 
     async def _session_override():
         yield session
@@ -995,7 +1037,7 @@ async def test_route_evaluate_llm_error_returns_needs_review(client):
         text="Vendor shall notify promptly.",  # no hours → deterministic skipped
     )
 
-    session, _, _ = _make_route_session(run_id, finding_id)
+    session, _, _ = _make_route_session(run_id, finding_id, [no_hours_hit])
 
     async def _session_override():
         yield session
@@ -1033,7 +1075,7 @@ async def test_route_evaluate_compliant(client):
         text=CONTRACT_24H_TEXT,
     )
 
-    session, _, _ = _make_route_session(run_id, finding_id)
+    session, _, _ = _make_route_session(run_id, finding_id, [contract_hit])
 
     async def _session_override():
         yield session
@@ -1134,7 +1176,7 @@ async def test_route_evaluate_response_schema(client):
         text=CONTRACT_72H_TEXT,
     )
 
-    session, _, _ = _make_route_session(run_id, finding_id)
+    session, _, _ = _make_route_session(run_id, finding_id, [contract_hit])
 
     async def _session_override():
         yield session
@@ -1240,6 +1282,7 @@ async def test_evaluate_compliance_policy_citations_populated():
     session = AsyncMock()
     session.add = MagicMock()
     session.flush = AsyncMock()
+    _configure_evidence_validation(session, [policy_hit, contract_hit])
 
     with patch("app.services.compliance.hybrid_search", side_effect=[[policy_hit], [contract_hit]]):
         from app.services.compliance import evaluate_compliance
@@ -1285,6 +1328,7 @@ async def test_evaluate_compliance_empty_policy_evidence_gives_empty_citations()
     session = AsyncMock()
     session.add = MagicMock()
     session.flush = AsyncMock()
+    _configure_evidence_validation(session, [contract_hit])
 
     with patch("app.services.compliance.hybrid_search", side_effect=[[], [contract_hit]]):
         from app.services.compliance import evaluate_compliance
@@ -1330,6 +1374,7 @@ async def test_evaluate_compliance_policy_citations_on_llm_path():
     session = AsyncMock()
     session.add = MagicMock()
     session.flush = AsyncMock()
+    _configure_evidence_validation(session, [policy_hit, contract_hit])
 
     with patch("app.services.compliance.hybrid_search", side_effect=[[policy_hit], [contract_hit]]):
         from app.services.compliance import evaluate_compliance
@@ -1370,6 +1415,7 @@ async def test_evaluate_compliance_policy_citations_capped_at_five():
     session = AsyncMock()
     session.add = MagicMock()
     session.flush = AsyncMock()
+    _configure_evidence_validation(session, [*policy_hits, contract_hit])
 
     with patch("app.services.compliance.hybrid_search", side_effect=[policy_hits, [contract_hit]]):
         from app.services.compliance import evaluate_compliance
@@ -1413,7 +1459,10 @@ async def test_policy_evidence_links_written_to_db():
         explanation="Gap.",
         confidence=0.95,
         policy_citations=[],        # citations on result are separate from DB links
-        contract_citations=[],
+        contract_citations=[Citation(
+            document_id=uuid.uuid4(), chunk_id=uuid.uuid4(), page_number=2,
+            quoted_text="Vendor will notify Customer.", document_type="vendor_contract",
+        )],
         method="deterministic",
     )
 
@@ -1421,6 +1470,8 @@ async def test_policy_evidence_links_written_to_db():
     session = AsyncMock()
     session.add = lambda obj: added_objects.append(obj)
     session.flush = AsyncMock()
+    _configure_evidence_validation(session, [policy_hit])
+    session.add_all = lambda rows: added_objects.extend(rows)
 
     run_id = uuid.uuid4()
     finding = await _persist_finding(session, run_id, result, [policy_hit])
@@ -1431,7 +1482,11 @@ async def test_policy_evidence_links_written_to_db():
     policy_links = [e for e in evidence_links if e.document_id == policy_doc_id]
     assert len(policy_links) == 1
     assert policy_links[0].page_number == 1
+    assert policy_links[0].chunk_id == policy_hit.chunk_id
     assert POLICY_24H[:50] in policy_links[0].passage_text
+    contract_links = [e for e in evidence_links if e.document_id != policy_doc_id]
+    assert len(contract_links) == 1
+    assert contract_links[0].chunk_id == result.contract_citations[0].chunk_id
 
 
 # ---------------------------------------------------------------------------
@@ -1462,7 +1517,7 @@ async def test_route_policy_citations_in_response(client):
         text=CONTRACT_72H_TEXT,
     )
 
-    session, _, _ = _make_route_session(run_id, finding_id)
+    session, _, _ = _make_route_session(run_id, finding_id, [policy_hit, contract_hit])
 
     async def _session_override():
         yield session
@@ -1515,7 +1570,7 @@ async def test_route_policy_citations_empty_when_no_policy_evidence(client):
         text=CONTRACT_72H_TEXT,
     )
 
-    session, _, _ = _make_route_session(run_id, finding_id)
+    session, _, _ = _make_route_session(run_id, finding_id, [contract_hit])
 
     async def _session_override():
         yield session

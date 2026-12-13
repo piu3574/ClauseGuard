@@ -67,6 +67,8 @@ async def search(
             semantic_rank=h.semantic_rank,
             fts_rank=h.fts_rank,
             cosine_distance=h.cosine_distance,
+            start_offset=h.start_offset,
+            end_offset=h.end_offset,
         )
         for h in hits
     ]
