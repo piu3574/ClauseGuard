@@ -31,6 +31,15 @@ class Base(DeclarativeBase):
     """Shared declarative base for all ORM models."""
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Ensure bare PostgreSQL URLs use the installed async psycopg v3 driver."""
+    if database_url.startswith("postgres://"):
+        return "postgresql+psycopg://" + database_url[len("postgres://"):]
+    if database_url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + database_url[len("postgresql://"):]
+    return database_url
+
+
 def get_engine() -> AsyncEngine:
     """
     Return the shared async engine, creating it on first call.
@@ -59,7 +68,7 @@ def get_engine() -> AsyncEngine:
         )
 
     _engine = create_async_engine(
-        settings.database_url,
+        normalize_database_url(settings.database_url),
         echo=settings.debug,   # logs SQL when DEBUG=true
         pool_pre_ping=True,    # discard stale connections automatically
         pool_size=5,

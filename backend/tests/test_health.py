@@ -130,3 +130,43 @@ async def test_health_db_runtime_error_does_not_expose_exception_details(client)
         "detail": "Database connection is not configured.",
     }
     assert sensitive_error not in response.text
+
+
+def test_normalize_database_url_maps_bare_postgres_schemes_to_psycopg():
+    from app.db.session import normalize_database_url
+
+    assert (
+        normalize_database_url("postgresql://user:pass@db.example.com:5432/postgres")
+        == "postgresql+psycopg://user:pass@db.example.com:5432/postgres"
+    )
+    assert (
+        normalize_database_url("postgres://user:pass@db.example.com:5432/postgres")
+        == "postgresql+psycopg://user:pass@db.example.com:5432/postgres"
+    )
+    assert (
+        normalize_database_url("postgresql+psycopg://user:pass@db.example.com:5432/postgres")
+        == "postgresql+psycopg://user:pass@db.example.com:5432/postgres"
+    )
+
+
+def test_get_engine_accepts_bare_postgresql_url_without_psycopg2(monkeypatch):
+    from app.db import session as db_session
+
+    settings = _unconfigured_settings()
+    settings.database_url = "postgresql://user:pass@127.0.0.1:5432/postgres"
+    settings.debug = False
+
+    orig_engine = db_session._engine
+    orig_factory = db_session._session_factory
+    monkeypatch.setattr(db_session, "_engine", None)
+    monkeypatch.setattr(db_session, "_session_factory", None)
+    monkeypatch.setattr(db_session, "get_settings", lambda: settings)
+
+    try:
+        engine = db_session.get_engine()
+        assert engine.dialect.name == "postgresql"
+        assert engine.dialect.driver == "psycopg"
+        engine.sync_engine.dispose()
+    finally:
+        db_session._engine = orig_engine
+        db_session._session_factory = orig_factory
